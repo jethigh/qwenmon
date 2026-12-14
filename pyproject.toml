@@ -1,0 +1,40 @@
+[project]
+name = "qwenmon"
+version = "0.1.0"
+description = "Stdlib-only polling daemon monitoring GPU/system stats and llama-server LLM throughput, logging activity-gated samples to JSONL."
+requires-python = ">=3.12"
+dependencies = []
+
+[project.optional-dependencies]
+tui = ["textual>=8.2,<9"]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.4",
+    "pyright>=1.1.370",
+    "textual>=8.2,<9",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/qwenmon"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+
+[tool.pyright]
+include = ["src", "tests"]
+typeCheckingMode = "standard"
+venvPath = "."
+venv = ".venv"

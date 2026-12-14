@@ -1,0 +1,36 @@
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+
+# Distribution / packaging (hatchling)
+build/
+dist/
+*.egg-info/
+*.egg
+.eggs/
+
+# Virtual environments (uv)
+.venv/
+venv/
+env/
+
+# Tooling caches
+.pytest_cache/
+.ruff_cache/
+.pyright/
+.mypy_cache/
+
+# Runtime data log written by the daemon (generated output, not source)
+qwenmon.jsonl
+
+# Environment / secrets (never commit)
+.env
+.env.*
+
+# OS / editor
+.DS_Store
+.idea/
+.vscode/
+*.swp
