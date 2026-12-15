@@ -8,6 +8,7 @@ from qwenmon.metrics import (
     LlmDelta,
     MetricsClient,
     extract_llm_metrics,
+    fetch_model_name,
     parse_prometheus,
 )
 
@@ -630,3 +631,70 @@ def test_read_delta_never_raises_on_response_read_failure() -> None:
 
     client = MetricsClient(opener=opener)
     assert client.read_delta(URL) is None
+
+
+def test_fetch_model_name_happy_path_drops_metrics_path() -> None:
+    opener = FakeOpener([b'{"data": [{"id": "/models/Qwen4-35B.gguf"}]}'])
+    assert fetch_model_name(URL, opener=opener) == "Qwen4-35B.gguf"
+    # The metrics path is dropped: the opener hits the server root's /v1/models.
+    assert opener.calls == [("http://localhost:8080/v1/models", 2.0)]
+
+
+def test_fetch_model_name_slash_free_id_returned_as_is() -> None:
+    opener = FakeOpener(['{"data": [{"id": "qwen4-35b"}]}'])
+    assert fetch_model_name(URL, opener=opener) == "qwen4-35b"
+
+
+def test_fetch_model_name_accepts_str_body() -> None:
+    class StrBodyResponse:
+        def read(self) -> str:
+            return '{"data": [{"id": "/models/Qwen4-35B.gguf"}]}'
+
+    def opener(url: str, *, timeout: float) -> StrBodyResponse:
+        return StrBodyResponse()
+
+    assert fetch_model_name(URL, opener=opener) == "Qwen4-35B.gguf"
+
+
+def test_fetch_model_name_malformed_json_returns_none() -> None:
+    opener = FakeOpener(["not json at all"])
+    assert fetch_model_name(URL, opener=opener) is None
+
+
+def test_fetch_model_name_empty_data_list_returns_none() -> None:
+    opener = FakeOpener(['{"data": []}'])
+    assert fetch_model_name(URL, opener=opener) is None
+
+
+def test_fetch_model_name_data_not_a_list_returns_none() -> None:
+    opener = FakeOpener(['{"data": {"0": {"id": "x"}}}'])
+    assert fetch_model_name(URL, opener=opener) is None
+
+
+def test_fetch_model_name_payload_not_a_dict_returns_none() -> None:
+    opener = FakeOpener(['[{"id": "x"}]'])
+    assert fetch_model_name(URL, opener=opener) is None
+
+
+def test_fetch_model_name_missing_nonstring_or_empty_id_returns_none() -> None:
+    for body in ('{"data": [{}]}', '{"data": [{"id": 42}]}', '{"data": [{"id": ""}]}'):
+        assert fetch_model_name(URL, opener=FakeOpener([body])) is None
+
+
+def test_fetch_model_name_first_entry_not_a_dict_returns_none() -> None:
+    opener = FakeOpener(['{"data": ["not-a-dict"]}'])
+    assert fetch_model_name(URL, opener=opener) is None
+
+
+def test_fetch_model_name_opener_error_returns_none() -> None:
+    opener = FakeOpener([URLError("connection refused")])
+    assert fetch_model_name(URL, opener=opener) is None
+
+
+def test_fetch_model_name_invalid_metrics_url_returns_none() -> None:
+    # No scheme/netloc: the derivation is unusable and the opener is never called.
+    opener = FakeOpener([])
+    assert fetch_model_name("not a url", opener=opener) is None
+    assert opener.calls == []
+    # A urlparse ValueError (malformed IPv6 host) is swallowed too.
+    assert fetch_model_name("http://[::1", opener=FakeOpener([])) is None

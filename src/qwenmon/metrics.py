@@ -33,9 +33,11 @@ so a zero reading must not suppress real throughput;
 (3) ``counter delta / wall time`` when wall > 0; else None.
 """
 
+import json
 import time
 from dataclasses import dataclass
 from typing import Any, Protocol
+from urllib.parse import urlparse
 from urllib.request import urlopen
 
 # Legacy llama: naming (tests/conftest.py fixture) first, current llamacpp: second.
@@ -232,6 +234,48 @@ def extract_llm_metrics(sampled: dict[str, float]) -> LlmSnapshot | None:
         prompt_seconds_total=sampled.get(_PROMPT_TIME_ACCUM),
         predicted_seconds_total=sampled.get(_PREDICTED_TIME_ACCUM),
     )
+
+
+def fetch_model_name(
+    metrics_url: str, *, opener: Opener = urlopen, timeout: float = 2.0
+) -> str | None:
+    """Fetch the running model's name from llama-server's ``/v1/models`` endpoint.
+
+    The server root is derived from ``metrics_url`` via ``urlparse`` as
+    ``"{scheme}://{netloc}/v1/models"`` — the metrics path is dropped, so a
+    proxy-path prefix would be lost (documented limitation). The first model's
+    ``id`` is returned as a basename: a path-bearing id like
+    ``/models/Qwen4-35B.gguf`` renders as ``Qwen4-35B.gguf``; a slash-free id
+    is returned as-is.
+
+    Returns None on ANY failure — a metrics URL without scheme or netloc, a
+    network/HTTP error, a non-JSON body, or a payload lacking a non-empty
+    string first-model ``id`` — and never raises.
+    """
+    try:
+        parsed = urlparse(metrics_url)
+        if not parsed.scheme or not parsed.netloc:
+            return None  # unusable derivation; the real opener would reject it too
+        root = f"{parsed.scheme}://{parsed.netloc}/v1/models"
+        response = opener(root, timeout=timeout)
+        body = response.read()
+        if isinstance(body, bytes):
+            body = body.decode("utf-8")
+        payload = json.loads(body)
+        if not isinstance(payload, dict):
+            return None
+        data = payload.get("data")
+        if not isinstance(data, list) or not data:
+            return None
+        first = data[0]
+        if not isinstance(first, dict):
+            return None
+        model_id = first.get("id")
+        if not isinstance(model_id, str) or not model_id:
+            return None
+        return model_id.rsplit("/", 1)[-1]
+    except Exception:
+        return None
 
 
 class MetricsClient:
