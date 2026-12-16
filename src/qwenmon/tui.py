@@ -847,8 +847,8 @@ class QwenmonTui(App):
             "gpu-util": f"Load   {format_percent(sample.gpu_util_percent)}",
             "vram": f"VRAM   {_bar(vram_percent)}  {vram_used}/{vram_total}",
             "gpu-temp": f"Temp   {format_float(sample.gpu_temp_celsius, 1)} °C",
-            "fan": f"Fan    {_format_int(sample.fan_rpm)} RPM · "
-            f"{format_percent(sample.fan_percent)}",
+            "fan": f"Fan    {_bar(sample.fan_percent)}  {format_percent(sample.fan_percent)}  "
+            f"{_format_int(sample.fan_rpm)} RPM",
             "phase": f"Phase  {sample.llm_phase or _NA}",
             "tokens": f"tokens/s   {_format_rate(sample.tokens_per_second)}"
             f"  (avg {_avg(self._tokens_history)})",

@@ -238,6 +238,9 @@ def test_dashboard_renders_all_fields(tmp_path: Path) -> None:
             assert "58.5 °C" in _field_text(app, "gpu-temp")
             assert "1850 RPM" in _field_text(app, "fan")
             assert "46.3%" in _field_text(app, "fan")
+            # The fan row is bar-first like VRAM/RAM: 46.3% → round(4.63) =
+            # 5/10 filled, then the percent, then the RPM — one line.
+            assert _field_text(app, "fan") == "Fan    █████░░░░░  46.3%  1850 RPM"
             # llama-server panel
             assert "95.26" in _field_text(app, "tokens")
             assert "409.60" in _field_text(app, "prompt-tokens")
@@ -292,6 +295,9 @@ def test_all_none_sample_renders_na(tmp_path: Path) -> None:
             ):
                 text = _field_text(app, field_id)
                 assert "n/a" in text, f"{field_id} should render n/a, got {text!r}"
+            # The fan row bars a missing percent too: all three parts n/a
+            # (the literal " RPM" suffix always stays).
+            assert _field_text(app, "fan") == "Fan    n/a  n/a  n/a RPM"
             # The rate rows render n/a for the live rate AND the empty window.
             assert _field_text(app, "tokens") == "tokens/s   n/a  (avg n/a)"
             assert _field_text(app, "prompt-tokens") == "prompt/s   n/a  (avg n/a)"
@@ -299,6 +305,32 @@ def test_all_none_sample_renders_na(tmp_path: Path) -> None:
             assert _field_text(app, "slots") == ""
             # The timestamp is always present, even in an all-None sample.
             assert "12:00:00 UTC" in app.sub_title
+            assert app.is_running
+
+    asyncio.run(scenario())
+
+
+def test_fan_row_partial_none(tmp_path: Path) -> None:
+    """The fan row renders each missing part as ``n/a``; present parts stay, no crash."""
+    sampler = _FixedSampler(_fixed_sample())
+
+    async def scenario() -> None:
+        # interval 3600 → the worker posts exactly one sample; further samples
+        # are fed directly on the UI thread (single writer, no race).
+        app = QwenmonTui(_config(tmp_path, interval=3600.0), sampler)
+        async with app.run_test() as pilot:
+            await _await_first_sample(app)
+            await pilot.pause()
+            # Both parts present: bar, percent, then RPM — one line.
+            assert _field_text(app, "fan") == "Fan    █████░░░░░  46.3%  1850 RPM"
+            # Missing RPM: the bar and percent still render; RPM becomes n/a.
+            app._apply_sample(_fixed_sample(fan_rpm=None))
+            await pilot.pause()
+            assert _field_text(app, "fan") == "Fan    █████░░░░░  46.3%  n/a RPM"
+            # Missing percent: bar and percent become n/a; RPM still renders.
+            app._apply_sample(_fixed_sample(fan_percent=None))
+            await pilot.pause()
+            assert _field_text(app, "fan") == "Fan    n/a  n/a  1850 RPM"
             assert app.is_running
 
     asyncio.run(scenario())

@@ -428,3 +428,31 @@ None-skip assertions, existing substring assertion unchanged, invariants hold,
 no regressions) were independently confirmed by Salviati against the files and
 agree with the verdict. The plan's Step 1 is therefore checked off on this
 verdict; the discrepancy is recorded here for audit-trail accuracy.
+
+---
+
+## Fan-Bar Plan, Step 1: Fan row gets a bar — `bar  %  RPM` on one line — verdict from simplicio
+
+All verification complete.
+
+## Audit evidence
+
+**Scope** — `git diff HEAD` against 7b44a08: only `src/qwenmon/tui.py` (±2 lines) and `tests/test_tui.py` (+32 lines) plus Salviati's `.agents/plan.md` spec update. No other tracked changes. (`my_plan.md` is an untracked pre-existing draft of the *previous* /slots feature; not an implementation change.)
+
+**Contract** — `tui.py:850-851` matches the plan contract f-string verbatim: `f"Fan    {_bar(sample.fan_percent)}  {format_percent(sample.fan_percent)}  " f"{_format_int(sample.fan_rpm)} RPM"`; spacing/separators identical to the `vram` row (line 848). None handling per-helper unchanged: `_bar`→`n/a` (tui.py:133), `format_percent`→`n/a` (tui.py:112), `_format_int`→`n/a` (tui.py:126). No new crash paths.
+
+**Deviations — both accepted:**
+1. Glyph count 5: `_BAR_WIDTH=10` (tui.py:52), `_bar(46.3)` = `round(4.63)` = 5 → `█████░░░░░`. Executed `_bar(46.3)` and compared against the test string — identical. The plan explicitly said "compute the exact glyph count from `_bar`'s rounding"; the 4-glyph sketch was illustrative.
+2. All-None row `Fan    n/a  n/a  n/a RPM`: the `" RPM"` suffix is a literal in the f-string and always renders; the test pins actual behavior. Correct interpretation.
+
+**Tests** — exact-string assertions added (not substring-weakening); legacy `"1850 RPM"`/`"46.3%"` substring asserts retained (test_tui.py:239-240); new `test_fan_row_partial_none` pins both directions (RPM-None and percent-None) with no-crash assertion, using the established single-writer direct-feed pattern (`interval=3600` + `app._apply_sample`, precedent at line 413+).
+
+**Invariants** — `hardware.py`, `sampler.py`, log writer, CSS, `pyproject.toml`/`uv.lock` untouched; no new dependencies; no `# noqa`/`# type: ignore`/skip/xfail in changed files; no stale `RPM ·` references anywhere in `src/`, `tests/`, `docs/`, README.
+
+**Commands actually run (repo root):**
+- `uv run ruff format --check . && uv run ruff check .` → `27 files already formatted` / `All checks passed!` (exit 0)
+- `uv run pyright` → `0 errors, 0 warnings, 0 informations` (exit 0)
+- `uv run pytest tests/test_tui.py` → **55 passed**
+- `uv run pytest` → **210 passed**
+
+STATUS: APPROVED
