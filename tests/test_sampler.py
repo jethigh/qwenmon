@@ -9,12 +9,12 @@ import pytest
 from conftest import ProcStatSnapshots
 
 from qwenmon.config import Config
-from qwenmon.metrics import LlmDelta, MetricsClient
+from qwenmon.llm import LlmState, RequestSummary, SlotsClient, SlotState
 from qwenmon.sampler import Sample, Sampler
 
 NOW = datetime(2026, 12, 13, 12, 0, 0, tzinfo=UTC)
 NOW_ISO = "2026-12-13T12:00:00+00:00"
-URL = "http://localhost:8080/metrics"
+URL = "http://localhost:8080"
 
 EXPECTED_KEYS = {
     "timestamp",
@@ -32,22 +32,86 @@ EXPECTED_KEYS = {
     "prompt_tokens_per_second",
     "prompt_tokens_delta",
     "predicted_tokens_delta",
-    "requests_processing",
+    "busy_slots",
+    "llm_phase",
+    "cached_tokens_delta",
+    "slots",
 }
 
-_BUSY_DELTA = LlmDelta(
+_BUSY_STATE = LlmState(
+    slots=(),
+    busy_slots=1,
+    phase="decode",
     tokens_per_second=95.26,
     prompt_tokens_per_second=409.6,
     prompt_tokens_delta=128,
     predicted_tokens_delta=1024,
+    cached_tokens_delta=64,
+    completed_requests=(),
 )
-_ZERO_DELTA = LlmDelta(
+_ZERO_STATE = LlmState(
+    slots=(),
+    busy_slots=0,
+    phase="idle",
     tokens_per_second=0.0,
     prompt_tokens_per_second=0.0,
     prompt_tokens_delta=0,
     predicted_tokens_delta=0,
+    cached_tokens_delta=0,
+    completed_requests=(),
 )
-_ALL_NONE_DELTA = LlmDelta(None, None, None, None)
+
+_SLOT = SlotState(
+    id=0,
+    processing=True,
+    phase="decode",
+    task_id=7,
+    context_tokens=576,
+    prompt_processed=512,
+    cached_tokens=128,
+    decoded_tokens=64,
+    remaining_tokens=448,
+    ctx_size=16384,
+)
+_SUMMARY = RequestSummary(
+    timestamp=NOW,
+    slot=0,
+    task_id=7,
+    prompt_tokens=512,
+    cached_tokens=128,
+    decoded_tokens=64,
+    duration_seconds=0.7,
+    tokens_per_second=91.43,
+    prefill_seconds=None,
+    prefill_tokens_per_second=None,
+    observed_from_start=True,
+)
+
+# Reachable /slots shapes where every rate/delta field is None: an empty payload
+# (daemon start) and a task's first poll (no prior observation to delta against).
+# Both carry confirmed busy/phase but can never satisfy the activity gate.
+_FIRST_TICK_STATE = LlmState(
+    slots=(),
+    busy_slots=0,
+    phase=None,
+    tokens_per_second=None,
+    prompt_tokens_per_second=None,
+    prompt_tokens_delta=None,
+    predicted_tokens_delta=None,
+    cached_tokens_delta=None,
+    completed_requests=(),
+)
+_FIRST_POLL_STATE = LlmState(
+    slots=(_SLOT,),
+    busy_slots=1,
+    phase="decode",
+    tokens_per_second=None,
+    prompt_tokens_per_second=None,
+    prompt_tokens_delta=None,
+    predicted_tokens_delta=None,
+    cached_tokens_delta=None,
+    completed_requests=(),
+)
 
 # Gate-neutral procfs contents: zero CPU delta between ticks, known meminfo values.
 VALID_STAT = "cpu  0 0 0 0 0 0 0 0 0 0\n"
@@ -61,24 +125,25 @@ VALID_MEMINFO = (
 
 def _config(gpu_path: Path) -> Config:
     return Config(
-        metrics_url=URL,
+        server_url=URL,
         interval=1.0,
         output=Path("qwenmon.jsonl"),
+        requests_output=Path("qwenmon-requests.jsonl"),
         gpu_path=gpu_path,
     )
 
 
-class StubClient(MetricsClient):
-    """MetricsClient stand-in returning queued deltas; records the requested URLs."""
+class StubClient(SlotsClient):
+    """SlotsClient stand-in returning queued states; records the read arguments."""
 
-    def __init__(self, deltas: list[LlmDelta | None]) -> None:
+    def __init__(self, states: list[LlmState | None]) -> None:
         super().__init__()
-        self._deltas = list(deltas)
-        self.urls: list[str] = []
+        self._states = list(states)
+        self.reads: list[tuple[str, datetime]] = []
 
-    def read_delta(self, url: str) -> LlmDelta | None:
-        self.urls.append(url)
-        return self._deltas.pop(0)
+    def read(self, server_url: str, now_utc: datetime) -> LlmState | None:
+        self.reads.append((server_url, now_utc))
+        return self._states.pop(0)
 
 
 def _sample(**overrides: Any) -> Sample:
@@ -99,7 +164,10 @@ def _sample(**overrides: Any) -> Sample:
         "prompt_tokens_per_second": 409.6,
         "prompt_tokens_delta": 128,
         "predicted_tokens_delta": 1024,
-        "requests_processing": 2,
+        "busy_slots": 1,
+        "llm_phase": "decode",
+        "cached_tokens_delta": 64,
+        "slots": (_SLOT,),
     }
     fields.update(overrides)
     return Sample(**fields)
@@ -125,7 +193,7 @@ def _set_gpu_util(gpu_tree: Path, util: str) -> None:
 def test_to_dict_keys_match_schema_exactly() -> None:
     record = _sample().to_dict()
     assert set(record) == EXPECTED_KEYS
-    assert len(record) == 16
+    assert len(record) == 19
 
 
 def test_to_dict_timestamp_is_utc_iso_string() -> None:
@@ -145,6 +213,23 @@ def test_to_dict_none_fields_stay_none() -> None:
     assert json.loads(json.dumps(record)) == record
 
 
+def test_to_dict_slots_serialize_as_objects_or_null() -> None:
+    record = _sample().to_dict()
+    assert record["slots"] == [_SLOT.to_dict()]
+    assert json.loads(json.dumps(record, allow_nan=False)) == record
+    empty = _sample(slots=()).to_dict()
+    assert empty["slots"] == []  # reachable with no slot objects: empty array, not null
+    unreachable = _sample(slots=None).to_dict()
+    assert unreachable["slots"] is None
+
+
+def test_to_dict_llm_display_fields_present() -> None:
+    record = _sample().to_dict()
+    assert record["busy_slots"] == 1
+    assert record["llm_phase"] == "decode"
+    assert record["cached_tokens_delta"] == 64
+
+
 # --- Happy path and CPU delta state ---
 
 
@@ -158,7 +243,7 @@ def test_collect_happy_path_populates_every_field(
     stat.write_text(fake_proc_stat.first)
     mem = tmp_path / "meminfo"
     mem.write_text(fake_meminfo)
-    client = StubClient([_BUSY_DELTA, _BUSY_DELTA])
+    client = StubClient([_BUSY_STATE, _BUSY_STATE])
     sampler = Sampler(_config(fake_gpu_tree), client, stat, mem)
 
     first = sampler.collect(NOW)
@@ -184,13 +269,16 @@ def test_collect_happy_path_populates_every_field(
         prompt_tokens_per_second=409.6,
         prompt_tokens_delta=128,
         predicted_tokens_delta=1024,
-        requests_processing=None,  # _BUSY_DELTA carries no requests gauge
+        busy_slots=1,
+        llm_phase="decode",
+        cached_tokens_delta=64,
+        slots=(),
     )
     record = second.to_dict()
     assert set(record) == EXPECTED_KEYS
     assert record["timestamp"] == NOW_ISO
     assert json.loads(json.dumps(record)) == record
-    assert client.urls == [URL, URL]  # configured metrics URL forwarded each tick
+    assert client.reads == [(URL, NOW), (URL, NOW)]  # server URL + tick stamped each read
 
 
 def test_collect_cpu_delta_is_none_on_first_tick_then_percent(
@@ -202,7 +290,7 @@ def test_collect_cpu_delta_is_none_on_first_tick_then_percent(
     stat.write_text(fake_proc_stat.first)
     mem = tmp_path / "meminfo"
     mem.write_text(VALID_MEMINFO)
-    sampler = Sampler(_config(fake_gpu_tree), StubClient([_ZERO_DELTA, _ZERO_DELTA]), stat, mem)
+    sampler = Sampler(_config(fake_gpu_tree), StubClient([_ZERO_STATE, _ZERO_STATE]), stat, mem)
 
     first = sampler.collect(NOW)
     assert first is not None
@@ -222,11 +310,11 @@ def test_gate_idle_gpu_with_zero_deltas_returns_none(
 ) -> None:
     _set_gpu_util(fake_gpu_tree, "0")
     stat, mem = proc_files
-    sampler = Sampler(_config(fake_gpu_tree), StubClient([_ZERO_DELTA]), stat, mem)
+    sampler = Sampler(_config(fake_gpu_tree), StubClient([_ZERO_STATE]), stat, mem)
     assert sampler.collect(NOW) is None
 
 
-def test_gate_busy_gpu_with_unavailable_metrics_returns_sample(
+def test_gate_busy_gpu_with_unavailable_llm_source_returns_sample(
     fake_gpu_tree: Path, proc_files: tuple[Path, Path]
 ) -> None:
     stat, mem = proc_files
@@ -245,8 +333,18 @@ def test_gate_idle_gpu_with_nonzero_delta_returns_sample(
 ) -> None:
     _set_gpu_util(fake_gpu_tree, "0")
     stat, mem = proc_files
-    delta = LlmDelta(None, None, 0, 1024)  # generation activity, no prompt activity
-    sampler = Sampler(_config(fake_gpu_tree), StubClient([delta]), stat, mem)
+    state = LlmState(
+        slots=(),
+        busy_slots=0,
+        phase=None,
+        tokens_per_second=None,
+        prompt_tokens_per_second=None,
+        prompt_tokens_delta=0,
+        predicted_tokens_delta=1024,  # generation activity, no prompt activity
+        cached_tokens_delta=None,
+        completed_requests=(),
+    )
+    sampler = Sampler(_config(fake_gpu_tree), StubClient([state]), stat, mem)
     sample = sampler.collect(NOW)
     assert sample is not None
     assert sample.gpu_util_percent == 0.0
@@ -258,8 +356,18 @@ def test_gate_negative_delta_counts_as_activity(
 ) -> None:
     _set_gpu_util(fake_gpu_tree, "0")
     stat, mem = proc_files
-    delta = LlmDelta(None, None, -5, 0)  # counter reset: nonzero, so still activity
-    sampler = Sampler(_config(fake_gpu_tree), StubClient([delta]), stat, mem)
+    state = LlmState(  # counter reset: nonzero, so still activity
+        slots=(),
+        busy_slots=0,
+        phase=None,
+        tokens_per_second=None,
+        prompt_tokens_per_second=None,
+        prompt_tokens_delta=-5,
+        predicted_tokens_delta=0,
+        cached_tokens_delta=None,
+        completed_requests=(),
+    )
+    sampler = Sampler(_config(fake_gpu_tree), StubClient([state]), stat, mem)
     sample = sampler.collect(NOW)
     assert sample is not None
     assert sample.prompt_tokens_delta == -5
@@ -270,7 +378,7 @@ def test_gate_missing_gpu_read_with_delta_returns_sample(
 ) -> None:
     missing_gpu = tmp_path / "missing-gpu"  # read_gpu degrades to all-None GpuStats
     stat, mem = proc_files
-    sampler = Sampler(_config(missing_gpu), StubClient([_BUSY_DELTA]), stat, mem)
+    sampler = Sampler(_config(missing_gpu), StubClient([_BUSY_STATE]), stat, mem)
     sample = sampler.collect(NOW)
     assert sample is not None
     assert sample.gpu_util_percent is None
@@ -281,30 +389,39 @@ def test_gate_missing_gpu_read_with_delta_returns_sample(
 def test_gate_all_idle_returns_none(fake_gpu_tree: Path, proc_files: tuple[Path, Path]) -> None:
     _set_gpu_util(fake_gpu_tree, "0")
     stat, mem = proc_files
-    sampler = Sampler(_config(fake_gpu_tree), StubClient([_ALL_NONE_DELTA]), stat, mem)
+    sampler = Sampler(_config(fake_gpu_tree), StubClient([_ZERO_STATE]), stat, mem)
     assert sampler.collect(NOW) is None
 
     sampler_none = Sampler(_config(fake_gpu_tree), StubClient([None]), stat, mem)
     assert sampler_none.collect(NOW) is None
 
 
-def test_gate_ignores_requests_processing_busy_signal(
+def test_gate_never_opens_on_busy_display_signal(
     fake_gpu_tree: Path, proc_files: tuple[Path, Path]
 ) -> None:
-    # ADR 0002 lock-in: an in-flight request must NOT open the gate by itself.
+    # ADR 0002 lock-in: a busy server with stalled counters must NOT open the
+    # gate by itself — busy_slots, llm_phase, cached_tokens_delta, and slots
+    # are display-only.
     _set_gpu_util(fake_gpu_tree, "0")
     stat, mem = proc_files
-    delta = LlmDelta(
+    state = LlmState(
+        slots=(_SLOT,),
+        busy_slots=2,
+        phase="decode",
         tokens_per_second=0.0,
         prompt_tokens_per_second=0.0,
         prompt_tokens_delta=0,
         predicted_tokens_delta=0,
-        requests_processing=1,
+        cached_tokens_delta=512,  # nonzero cache activity alone must not gate
+        completed_requests=(),
     )
-    sampler = Sampler(_config(fake_gpu_tree), StubClient([delta, delta]), stat, mem)
+    sampler = Sampler(_config(fake_gpu_tree), StubClient([state, state]), stat, mem)
 
     ungated = sampler.collect_sample(NOW)
-    assert ungated.requests_processing == 1  # propagated for display
+    assert ungated.busy_slots == 2  # propagated for display
+    assert ungated.llm_phase == "decode"
+    assert ungated.cached_tokens_delta == 512
+    assert ungated.slots == (_SLOT,)
 
     assert sampler.collect(NOW) is None  # gate unchanged: no GPU/delta activity
 
@@ -313,19 +430,18 @@ def test_gate_ignores_requests_processing_busy_signal(
 
 
 @pytest.mark.parametrize(
-    "delta",
+    "state",
     [
-        _ZERO_DELTA,
-        _ALL_NONE_DELTA,
-        None,  # metrics endpoint unavailable: all four LLM fields are None
+        _ZERO_STATE,
+        None,  # /slots endpoint unreachable: all LLM fields are None
     ],
 )
 def test_collect_sample_returns_sample_on_idle_tick(
-    fake_gpu_tree: Path, proc_files: tuple[Path, Path], delta: LlmDelta | None
+    fake_gpu_tree: Path, proc_files: tuple[Path, Path], state: LlmState | None
 ) -> None:
     _set_gpu_util(fake_gpu_tree, "0")
     stat, mem = proc_files
-    sampler = Sampler(_config(fake_gpu_tree), StubClient([delta, delta]), stat, mem)
+    sampler = Sampler(_config(fake_gpu_tree), StubClient([state, state]), stat, mem)
 
     sample = sampler.collect_sample(NOW)
     assert sample is not None  # collect_sample never applies the gate
@@ -337,13 +453,54 @@ def test_collect_sample_returns_sample_on_idle_tick(
     assert sampler.collect(NOW) is None  # the gate still suppresses the idle tick
 
 
+@pytest.mark.parametrize(
+    ("state", "expected_busy_slots", "expected_phase", "expected_slots"),
+    [
+        # Daemon start: /slots reachable but empty — nothing to delta against,
+        # and no parsed slots means phase stays None.
+        (_FIRST_TICK_STATE, 0, None, ()),
+        # A task's first poll: busy and phase are confirmed, but every rate
+        # and delta is None until a second poll of the same task exists.
+        (_FIRST_POLL_STATE, 1, "decode", (_SLOT,)),
+    ],
+)
+def test_collect_sample_propagates_none_deltas_and_gate_stays_closed(
+    fake_gpu_tree: Path,
+    proc_files: tuple[Path, Path],
+    state: LlmState,
+    expected_busy_slots: int,
+    expected_phase: str | None,
+    expected_slots: tuple[SlotState, ...],
+) -> None:
+    # Reachable all-None-delta shapes (Step 3 audit): collect_sample must
+    # propagate the confirmed display fields with None deltas, while the gate
+    # still suppresses the tick — None never counts as activity, and busy
+    # slots / phase never gate on their own (ADR 0002).
+    _set_gpu_util(fake_gpu_tree, "0")
+    stat, mem = proc_files
+    sampler = Sampler(_config(fake_gpu_tree), StubClient([state, state]), stat, mem)
+
+    sample = sampler.collect_sample(NOW)
+    assert sample is not None  # collect_sample never applies the gate
+    assert sample.tokens_per_second is None
+    assert sample.prompt_tokens_per_second is None
+    assert sample.prompt_tokens_delta is None
+    assert sample.predicted_tokens_delta is None
+    assert sample.busy_slots == expected_busy_slots  # confirmed fields propagate
+    assert sample.llm_phase == expected_phase
+    assert sample.cached_tokens_delta is None
+    assert sample.slots == expected_slots
+
+    assert sampler.collect(NOW) is None  # GPU 0 + all-None deltas: gate suppresses
+
+
 def test_collect_sample_and_collect_agree_on_busy_tick(
     fake_gpu_tree: Path, proc_files: tuple[Path, Path]
 ) -> None:
     stat, mem = proc_files
 
     def _fresh_sampler() -> Sampler:
-        return Sampler(_config(fake_gpu_tree), StubClient([_BUSY_DELTA]), stat, mem)
+        return Sampler(_config(fake_gpu_tree), StubClient([_BUSY_STATE]), stat, mem)
 
     sample = _fresh_sampler().collect_sample(NOW)
     gated = _fresh_sampler().collect(NOW)
@@ -355,47 +512,52 @@ def test_collect_sample_and_collect_agree_on_busy_tick(
     assert sample.predicted_tokens_delta == 1024
 
 
-def test_collect_sample_propagates_requests_processing(
+def test_collect_sample_propagates_llm_display_fields(
     fake_gpu_tree: Path, proc_files: tuple[Path, Path]
 ) -> None:
     _set_gpu_util(fake_gpu_tree, "0")
     stat, mem = proc_files
-    delta = LlmDelta(
+    state = LlmState(
+        slots=(_SLOT,),
+        busy_slots=2,
+        phase="prefill",
         tokens_per_second=0.0,
         prompt_tokens_per_second=0.0,
         prompt_tokens_delta=0,
         predicted_tokens_delta=0,
-        requests_processing=2,
+        cached_tokens_delta=3,
+        completed_requests=(),
     )
-    sampler = Sampler(_config(fake_gpu_tree), StubClient([delta]), stat, mem)
+    sampler = Sampler(_config(fake_gpu_tree), StubClient([state]), stat, mem)
 
     sample = sampler.collect_sample(NOW)
-    assert sample.requests_processing == 2
+    assert sample.busy_slots == 2
+    assert sample.llm_phase == "prefill"
+    assert sample.cached_tokens_delta == 3
+    assert sample.slots == (_SLOT,)
     record = sample.to_dict()
-    assert record["requests_processing"] == 2
+    assert record["busy_slots"] == 2
+    assert record["llm_phase"] == "prefill"
+    assert record["cached_tokens_delta"] == 3
+    assert record["slots"] == [_SLOT.to_dict()]
     assert json.loads(json.dumps(record, allow_nan=False)) == record
 
 
-def test_collect_sample_requests_processing_zero_stays_zero(
+def test_collect_sample_llm_fields_zero_stay_zero(
     fake_gpu_tree: Path, proc_files: tuple[Path, Path]
 ) -> None:
     _set_gpu_util(fake_gpu_tree, "0")
     stat, mem = proc_files
-    delta = LlmDelta(
-        tokens_per_second=0.0,
-        prompt_tokens_per_second=0.0,
-        prompt_tokens_delta=0,
-        predicted_tokens_delta=0,
-        requests_processing=0,  # idle server: distinct from None (gauge absent)
-    )
-    sampler = Sampler(_config(fake_gpu_tree), StubClient([delta]), stat, mem)
+    sampler = Sampler(_config(fake_gpu_tree), StubClient([_ZERO_STATE]), stat, mem)
 
     sample = sampler.collect_sample(NOW)
-    assert sample.requests_processing == 0
-    assert sample.to_dict()["requests_processing"] == 0
+    assert sample.busy_slots == 0  # idle server: distinct from None (unreachable)
+    assert sample.llm_phase == "idle"
+    assert sample.cached_tokens_delta == 0
+    assert sample.to_dict()["busy_slots"] == 0
 
 
-def test_collect_sample_requests_processing_none_when_delta_unavailable(
+def test_collect_sample_llm_fields_none_when_unreachable(
     fake_gpu_tree: Path, proc_files: tuple[Path, Path]
 ) -> None:
     _set_gpu_util(fake_gpu_tree, "0")
@@ -403,44 +565,106 @@ def test_collect_sample_requests_processing_none_when_delta_unavailable(
     sampler = Sampler(_config(fake_gpu_tree), StubClient([None]), stat, mem)
 
     sample = sampler.collect_sample(NOW)
-    assert sample.requests_processing is None
-    assert sample.to_dict()["requests_processing"] is None
-
-
-def test_collect_sample_source_failure_returns_none_fields_without_raising(
-    fake_gpu_tree: Path, proc_files: tuple[Path, Path], tmp_path: Path
-) -> None:
-    missing_gpu = tmp_path / "missing-gpu"  # read_gpu degrades to all-None GpuStats
-    stat = tmp_path / "stat"
-    stat.write_text("no aggregate cpu line\n")  # read_cpu_times raises OSError
-    sampler = Sampler(
-        _config(missing_gpu),
-        StubClient([None]),  # metrics endpoint unavailable
-        stat,
-        tmp_path / "missing-meminfo",
-    )
-
-    sample = sampler.collect_sample(NOW)  # must not raise on any source failure
-    assert sample is not None
-    assert sample.timestamp == NOW
-    assert sample.gpu_util_percent is None
-    assert sample.vram_used_bytes is None
-    assert sample.vram_total_bytes is None
-    assert sample.gpu_temp_celsius is None
-    assert sample.fan_rpm is None
-    assert sample.fan_percent is None
-    assert sample.cpu_percent is None
-    assert sample.mem_total_bytes is None
-    assert sample.mem_available_bytes is None
-    assert sample.swap_free_bytes is None
-    assert sample.tokens_per_second is None
-    assert sample.prompt_tokens_per_second is None
-    assert sample.prompt_tokens_delta is None
-    assert sample.predicted_tokens_delta is None
-    assert sample.requests_processing is None
+    assert sample.busy_slots is None
+    assert sample.llm_phase is None
+    assert sample.cached_tokens_delta is None
+    assert sample.slots is None
     record = sample.to_dict()
-    assert set(record) == EXPECTED_KEYS
-    assert json.loads(json.dumps(record)) == record
+    assert record["busy_slots"] is None
+    assert record["llm_phase"] is None
+    assert record["cached_tokens_delta"] is None
+    assert record["slots"] is None
+
+
+# --- Request-summary drain buffering ---
+
+
+def test_drain_requests_empty_by_default(
+    fake_gpu_tree: Path, proc_files: tuple[Path, Path]
+) -> None:
+    stat, mem = proc_files
+    sampler = Sampler(_config(fake_gpu_tree), StubClient([_BUSY_STATE]), stat, mem)
+    assert sampler.drain_requests() == ()
+
+
+def test_drain_requests_returns_buffered_summaries_once(
+    fake_gpu_tree: Path, proc_files: tuple[Path, Path]
+) -> None:
+    stat, mem = proc_files
+    state = LlmState(
+        slots=(),
+        busy_slots=0,
+        phase="idle",
+        tokens_per_second=None,
+        prompt_tokens_per_second=None,
+        prompt_tokens_delta=None,
+        predicted_tokens_delta=None,
+        cached_tokens_delta=None,
+        completed_requests=(_SUMMARY,),
+    )
+    sampler = Sampler(_config(fake_gpu_tree), StubClient([state]), stat, mem)
+
+    sampler.collect_sample(NOW)
+    assert sampler.drain_requests() == (_SUMMARY,)
+    assert sampler.drain_requests() == ()  # buffer cleared: each summary returned once
+
+
+def test_drain_requests_accumulates_across_ticks(
+    fake_gpu_tree: Path, proc_files: tuple[Path, Path]
+) -> None:
+    stat, mem = proc_files
+    first = LlmState(
+        slots=(),
+        busy_slots=0,
+        phase="idle",
+        tokens_per_second=None,
+        prompt_tokens_per_second=None,
+        prompt_tokens_delta=None,
+        predicted_tokens_delta=None,
+        cached_tokens_delta=None,
+        completed_requests=(),
+    )
+    second = LlmState(
+        slots=(),
+        busy_slots=0,
+        phase="idle",
+        tokens_per_second=None,
+        prompt_tokens_per_second=None,
+        prompt_tokens_delta=None,
+        predicted_tokens_delta=None,
+        cached_tokens_delta=None,
+        completed_requests=(_SUMMARY,),
+    )
+    sampler = Sampler(_config(fake_gpu_tree), StubClient([first, second]), stat, mem)
+
+    sampler.collect_sample(NOW)
+    assert sampler.drain_requests() == ()  # nothing completed on tick 1
+    sampler.collect_sample(NOW)
+    assert sampler.drain_requests() == (_SUMMARY,)  # tick 2's completion is drained
+
+
+def test_gated_collect_still_buffers_summaries(
+    fake_gpu_tree: Path, proc_files: tuple[Path, Path]
+) -> None:
+    # The activity gate suppresses the sample record only; completed-request
+    # summaries must survive a gated tick (they are written ungated by main).
+    _set_gpu_util(fake_gpu_tree, "0")
+    stat, mem = proc_files
+    state = LlmState(
+        slots=(),
+        busy_slots=0,
+        phase="idle",
+        tokens_per_second=0.0,
+        prompt_tokens_per_second=0.0,
+        prompt_tokens_delta=0,
+        predicted_tokens_delta=0,
+        cached_tokens_delta=0,
+        completed_requests=(_SUMMARY,),
+    )
+    sampler = Sampler(_config(fake_gpu_tree), StubClient([state]), stat, mem)
+
+    assert sampler.collect(NOW) is None  # gated out
+    assert sampler.drain_requests() == (_SUMMARY,)  # but buffered and drainable
 
 
 # --- Source failure tolerance ---
@@ -451,7 +675,7 @@ def test_collect_survives_missing_proc_stat(
 ) -> None:
     _, mem = proc_files
     sampler = Sampler(
-        _config(fake_gpu_tree), StubClient([_ZERO_DELTA]), tmp_path / "missing-stat", mem
+        _config(fake_gpu_tree), StubClient([_ZERO_STATE]), tmp_path / "missing-stat", mem
     )
     sample = sampler.collect(NOW)
     assert sample is not None  # busy GPU still passes the gate
@@ -473,7 +697,7 @@ def test_collect_survives_malformed_proc_stat(
     stat = tmp_path / "stat"
     stat.write_text(content)
     _, mem = proc_files
-    sampler = Sampler(_config(fake_gpu_tree), StubClient([_ZERO_DELTA]), stat, mem)
+    sampler = Sampler(_config(fake_gpu_tree), StubClient([_ZERO_STATE]), stat, mem)
     sample = sampler.collect(NOW)
     assert sample is not None
     assert sample.cpu_percent is None
@@ -486,7 +710,7 @@ def test_collect_preserves_cpu_prev_state_across_failed_read(
     stat = tmp_path / "stat"
     _, mem = proc_files
     stat.write_text("cpu  100 0 0 900 0 0 0 0\n")  # stat A
-    sampler = Sampler(_config(fake_gpu_tree), StubClient([_ZERO_DELTA] * 3), stat, mem)
+    sampler = Sampler(_config(fake_gpu_tree), StubClient([_ZERO_STATE] * 3), stat, mem)
 
     first = sampler.collect(NOW)
     assert first is not None  # busy GPU passes the gate
@@ -515,7 +739,7 @@ def test_collect_survives_missing_meminfo(
 ) -> None:
     stat, _ = proc_files
     sampler = Sampler(
-        _config(fake_gpu_tree), StubClient([_ZERO_DELTA]), stat, tmp_path / "missing-meminfo"
+        _config(fake_gpu_tree), StubClient([_ZERO_STATE]), stat, tmp_path / "missing-meminfo"
     )
     sample = sampler.collect(NOW)
     assert sample is not None
@@ -525,6 +749,45 @@ def test_collect_survives_missing_meminfo(
     assert sample.cpu_percent is None  # unrelated source unaffected
 
 
+def test_collect_sample_source_failure_returns_none_fields_without_raising(
+    fake_gpu_tree: Path, proc_files: tuple[Path, Path], tmp_path: Path
+) -> None:
+    missing_gpu = tmp_path / "missing-gpu"  # read_gpu degrades to all-None GpuStats
+    stat = tmp_path / "stat"
+    stat.write_text("no aggregate cpu line\n")  # read_cpu_times raises OSError
+    sampler = Sampler(
+        _config(missing_gpu),
+        StubClient([None]),  # /slots endpoint unavailable
+        stat,
+        tmp_path / "missing-meminfo",
+    )
+
+    sample = sampler.collect_sample(NOW)  # must not raise on any source failure
+    assert sample is not None
+    assert sample.timestamp == NOW
+    assert sample.gpu_util_percent is None
+    assert sample.vram_used_bytes is None
+    assert sample.vram_total_bytes is None
+    assert sample.gpu_temp_celsius is None
+    assert sample.fan_rpm is None
+    assert sample.fan_percent is None
+    assert sample.cpu_percent is None
+    assert sample.mem_total_bytes is None
+    assert sample.mem_available_bytes is None
+    assert sample.swap_free_bytes is None
+    assert sample.tokens_per_second is None
+    assert sample.prompt_tokens_per_second is None
+    assert sample.prompt_tokens_delta is None
+    assert sample.predicted_tokens_delta is None
+    assert sample.busy_slots is None
+    assert sample.llm_phase is None
+    assert sample.cached_tokens_delta is None
+    assert sample.slots is None
+    record = sample.to_dict()
+    assert set(record) == EXPECTED_KEYS
+    assert json.loads(json.dumps(record)) == record
+
+
 # --- Non-finite sanitization (Step 4 audit carry-forward) ---
 
 
@@ -532,13 +795,18 @@ def test_collect_sanitizes_non_finite_llm_rates(
     fake_gpu_tree: Path, proc_files: tuple[Path, Path]
 ) -> None:
     stat, mem = proc_files
-    delta = LlmDelta(
+    state = LlmState(
+        slots=(),
+        busy_slots=1,
+        phase="decode",
         tokens_per_second=float("nan"),
         prompt_tokens_per_second=float("inf"),
         prompt_tokens_delta=128,
         predicted_tokens_delta=1024,
+        cached_tokens_delta=64,
+        completed_requests=(),
     )
-    sampler = Sampler(_config(fake_gpu_tree), StubClient([delta]), stat, mem)
+    sampler = Sampler(_config(fake_gpu_tree), StubClient([state]), stat, mem)
     sample = sampler.collect(NOW)
     assert sample is not None
     assert sample.tokens_per_second is None
@@ -559,6 +827,16 @@ def test_non_finite_rates_never_count_as_activity(
 ) -> None:
     _set_gpu_util(fake_gpu_tree, "0")
     stat, mem = proc_files
-    delta = LlmDelta(float("nan"), float("inf"), 0, 0)  # sanitizes to all-None
-    sampler = Sampler(_config(fake_gpu_tree), StubClient([delta]), stat, mem)
+    state = LlmState(  # sanitizes to all-None rates; zero int deltas
+        slots=(),
+        busy_slots=0,
+        phase="idle",
+        tokens_per_second=float("nan"),
+        prompt_tokens_per_second=float("inf"),
+        prompt_tokens_delta=0,
+        predicted_tokens_delta=0,
+        cached_tokens_delta=0,
+        completed_requests=(),
+    )
+    sampler = Sampler(_config(fake_gpu_tree), StubClient([state]), stat, mem)
     assert sampler.collect(NOW) is None

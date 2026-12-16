@@ -11,12 +11,12 @@ import pytest
 
 from qwenmon import __main__ as main_mod
 from qwenmon.config import Config
+from qwenmon.llm import RequestSummary, SlotsClient
 from qwenmon.log_writer import LogWriter
-from qwenmon.metrics import MetricsClient
 from qwenmon.sampler import Sample
 
 _INTERVAL = 0.25
-_METRICS_URL = "http://example:9999/metrics"
+_SERVER_URL = "http://example:9999"
 
 
 @pytest.fixture(autouse=True)
@@ -27,11 +27,12 @@ def _clear_stop_flag() -> Iterator[None]:
     main_mod._stop_requested = False
 
 
-def _config(output: Path) -> Config:
+def _config(output: Path, requests_output: Path) -> Config:
     return Config(
-        metrics_url=_METRICS_URL,
+        server_url=_SERVER_URL,
         interval=_INTERVAL,
         output=output,
+        requests_output=requests_output,
         gpu_path=Path("/nonexistent-qwenmon-test"),  # never read: sampler is injected
     )
 
@@ -54,7 +55,27 @@ def _make_sample(timestamp: datetime) -> Sample:
         prompt_tokens_per_second=409.6,
         prompt_tokens_delta=128,
         predicted_tokens_delta=1024,
-        requests_processing=2,
+        busy_slots=1,
+        llm_phase="decode",
+        cached_tokens_delta=64,
+        slots=None,
+    )
+
+
+def _make_summary(timestamp: datetime) -> RequestSummary:
+    """One completed-request summary for request-writer assertions."""
+    return RequestSummary(
+        timestamp=timestamp,
+        slot=0,
+        task_id=7,
+        prompt_tokens=512,
+        cached_tokens=128,
+        decoded_tokens=64,
+        duration_seconds=0.7,
+        tokens_per_second=91.43,
+        prefill_seconds=None,
+        prefill_tokens_per_second=None,
+        observed_from_start=True,
     )
 
 
@@ -63,16 +84,24 @@ def _stamps(count: int) -> list[datetime]:
 
 
 class _FakeSampler:
-    """Sampler stand-in: pops one queued result per tick.
+    """Sampler stand-in: pops one queued result per tick, one queued drain per tick.
 
     A queued ``BaseException`` is raised instead of returned (scripts failures,
     including ``KeyboardInterrupt``); ``None`` simulates an activity-gated tick.
-    Records every ``collect`` argument so tests can assert clock wiring.
+    The drain queue is optional: ticks without a queued drain return an empty
+    tuple. Records every ``collect`` argument and every drain so tests can
+    assert clock wiring and drain-on-every-tick behavior.
     """
 
-    def __init__(self, results: list[Sample | None | BaseException]) -> None:
+    def __init__(
+        self,
+        results: list[Sample | None | BaseException],
+        drains: list[tuple[RequestSummary, ...]] | None = None,
+    ) -> None:
         self._results = list(results)
+        self._drains = list(drains) if drains is not None else []
         self.calls: list[datetime] = []
+        self.drains = 0
 
     def collect(self, now_utc: datetime) -> Sample | None:
         self.calls.append(now_utc)
@@ -80,6 +109,10 @@ class _FakeSampler:
         if isinstance(item, BaseException):
             raise item
         return item
+
+    def drain_requests(self) -> tuple[RequestSummary, ...]:
+        self.drains += 1
+        return self._drains.pop(0) if self._drains else ()
 
 
 class _FakeClock:
@@ -115,7 +148,7 @@ def test_run_loop_writes_gate_passing_samples_and_skips_gated_ticks(tmp_path: Pa
 
     with LogWriter(out) as writer:
         main_mod._run_loop(
-            _config(out),
+            _config(out, tmp_path / "requests.jsonl"),
             sampler,
             writer,
             sleep=sleeps.append,
@@ -140,7 +173,7 @@ def test_run_loop_stops_after_exactly_n_ticks(tmp_path: Path) -> None:
 
     with LogWriter(out) as writer:
         main_mod._run_loop(
-            _config(out),
+            _config(out, tmp_path / "requests.jsonl"),
             sampler,
             writer,
             sleep=sleeps.append,
@@ -151,6 +184,70 @@ def test_run_loop_stops_after_exactly_n_ticks(tmp_path: Path) -> None:
     assert sleeps == [_INTERVAL] * 3  # exactly 3 sleeps: one per tick, then the stop check
     assert len(sampler.calls) == 3
     assert out.read_text(encoding="utf-8") == ""  # every tick gated: nothing written
+
+
+# --- Request summaries: ungated writes, drain-per-tick, drop-without-writer ---
+
+
+def test_run_loop_writes_request_summaries_ungated_even_on_gated_ticks(tmp_path: Path) -> None:
+    """Summaries go to the requests file even when the sample itself was gated out."""
+    out = tmp_path / "log.jsonl"
+    requests_out = tmp_path / "requests.jsonl"
+    stamps = _stamps(3)
+    samples = [_make_sample(stamp) for stamp in stamps]
+    summaries = [_make_summary(stamp) for stamp in stamps]
+    # Tick 1: sample written + summary. Tick 2: gated out, but its summary
+    # must still be written (ungated). Tick 3: sample + summary.
+    sampler = _FakeSampler(
+        [samples[0], None, samples[2]],
+        drains=[(summaries[0],), (summaries[1],), (summaries[2],)],
+    )
+
+    with (
+        LogWriter(out) as writer,
+        LogWriter(requests_out) as request_writer,
+    ):
+        main_mod._run_loop(
+            _config(out, requests_out),
+            sampler,
+            writer,
+            request_writer,
+            sleep=lambda seconds: None,
+            clock=_FakeClock(stamps),
+            should_stop=_StopAfterTicks(3),
+        )
+
+    lines = out.read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 2  # the gated tick wrote no sample
+    request_lines = requests_out.read_text(encoding="utf-8").splitlines()
+    records = [json.loads(line) for line in request_lines]
+    assert records == [summary.to_dict() for summary in summaries]  # all three, ungated
+    assert records[1]["timestamp"] == stamps[1].isoformat()
+    assert sampler.drains == 3  # drained exactly once per tick
+
+
+def test_run_loop_drops_summaries_when_request_writer_is_none(tmp_path: Path) -> None:
+    """No request writer: the sampler is still drained every tick, results dropped."""
+    out = tmp_path / "log.jsonl"
+    stamps = _stamps(2)
+    sampler = _FakeSampler(
+        [_make_sample(stamp) for stamp in stamps],
+        drains=[(_make_summary(stamps[0]),), (_make_summary(stamps[1]),)],
+    )
+
+    with LogWriter(out) as writer:
+        main_mod._run_loop(
+            _config(out, tmp_path / "requests.jsonl"),
+            sampler,
+            writer,
+            sleep=lambda seconds: None,
+            clock=_FakeClock(stamps),
+            should_stop=_StopAfterTicks(2),
+        )
+
+    assert sampler.drains == 2  # drain still happens with no writer
+    assert len(out.read_text(encoding="utf-8").splitlines()) == 2  # samples unaffected
+    assert not (tmp_path / "requests.jsonl").exists()  # nothing written anywhere
 
 
 # --- Signal handling ---
@@ -178,18 +275,22 @@ def test_request_stop_sets_flag_and_handlers_install_and_restore() -> None:
 # --- main: wiring, exit codes, end-to-end ---
 
 
-def test_main_wires_config_sampler_and_writer(
+def test_main_wires_config_sampler_and_writers(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     out = tmp_path / "log.jsonl"
+    requests_out = tmp_path / "requests.jsonl"
     captured: dict[str, Any] = {}
 
-    def record_run_loop(config: Config, sampler: object, writer: object) -> None:
+    def record_run_loop(
+        config: Config, sampler: object, writer: object, request_writer: object
+    ) -> None:
         captured["config"] = config
         captured["sampler"] = sampler
         captured["writer"] = writer
+        captured["request_writer"] = request_writer
 
-    def record_sampler(config: Config, client: MetricsClient) -> _FakeSampler:
+    def record_sampler(config: Config, client: SlotsClient) -> _FakeSampler:
         captured["sampler_config"] = config
         captured["client"] = client
         return _FakeSampler([])
@@ -198,18 +299,32 @@ def test_main_wires_config_sampler_and_writer(
     monkeypatch.setattr(main_mod, "Sampler", record_sampler)
     handlers_before = (signal.getsignal(signal.SIGINT), signal.getsignal(signal.SIGTERM))
 
-    rc = main_mod.main(["--output", str(out), "--interval", "0.5", "--metrics-url", _METRICS_URL])
+    rc = main_mod.main(
+        [
+            "--output",
+            str(out),
+            "--requests-output",
+            str(requests_out),
+            "--interval",
+            "0.5",
+            "--server-url",
+            _SERVER_URL,
+        ]
+    )
 
     assert rc == 0
     config = captured["config"]
     assert config.output == out
+    assert config.requests_output == requests_out
     assert config.interval == 0.5
-    assert config.metrics_url == _METRICS_URL
+    assert config.server_url == _SERVER_URL
     assert captured["sampler_config"] is config  # Sampler built from the parsed config
-    assert isinstance(captured["client"], MetricsClient)
+    assert isinstance(captured["client"], SlotsClient)
     assert isinstance(captured["sampler"], _FakeSampler)
     assert isinstance(captured["writer"], LogWriter)
-    assert out.exists()  # LogWriter eagerly opens the output file
+    assert isinstance(captured["request_writer"], LogWriter)
+    assert out.exists()  # LogWriter eagerly opens the sample output file
+    assert requests_out.exists()  # and the requests output file
     handlers_after = (signal.getsignal(signal.SIGINT), signal.getsignal(signal.SIGTERM))
     assert handlers_after == handlers_before  # handlers restored on the way out
 
@@ -232,10 +347,22 @@ def test_main_end_to_end_stops_on_signal_flag(
                 main_mod._request_stop(signal.SIGINT, None)  # simulate SIGINT arriving
             return _make_sample(now_utc)
 
+        def drain_requests(self) -> tuple[RequestSummary, ...]:
+            return ()
+
     sampler = SignalingSampler()
     monkeypatch.setattr(main_mod, "Sampler", lambda config, client: sampler)
 
-    rc = main_mod.main(["--output", str(out), "--interval", "0.001"])
+    rc = main_mod.main(
+        [
+            "--output",
+            str(out),
+            "--requests-output",
+            str(tmp_path / "requests.jsonl"),
+            "--interval",
+            "0.001",
+        ]
+    )
 
     assert rc == 0  # clean shutdown on the stop request
     assert sampler.calls == ticks
@@ -271,10 +398,22 @@ def test_main_resets_stop_flag_before_running_loop(
                 main_mod._request_stop(signal.SIGINT, None)
             return _make_sample(now_utc)
 
+        def drain_requests(self) -> tuple[RequestSummary, ...]:
+            return ()
+
     sampler = SignalingSampler()
     monkeypatch.setattr(main_mod, "Sampler", lambda config, client: sampler)
 
-    rc = main_mod.main(["--output", str(out), "--interval", "0.001"])
+    rc = main_mod.main(
+        [
+            "--output",
+            str(out),
+            "--requests-output",
+            str(tmp_path / "requests.jsonl"),
+            "--interval",
+            "0.001",
+        ]
+    )
 
     assert sampler.calls == ticks  # the loop ran: main() reset the flag on entry
     lines = out.read_text(encoding="utf-8").splitlines()
@@ -302,10 +441,22 @@ def test_main_survives_per_tick_exception(
                 main_mod._request_stop(signal.SIGINT, None)
             return _make_sample(now_utc)
 
+        def drain_requests(self) -> tuple[RequestSummary, ...]:
+            return ()
+
     sampler = FlakySampler()
     monkeypatch.setattr(main_mod, "Sampler", lambda config, client: sampler)
 
-    rc = main_mod.main(["--output", str(out), "--interval", "0.001"])
+    rc = main_mod.main(
+        [
+            "--output",
+            str(out),
+            "--requests-output",
+            str(tmp_path / "requests.jsonl"),
+            "--interval",
+            "0.001",
+        ]
+    )
 
     err = capsys.readouterr().err
     assert "RuntimeError" in err
@@ -324,7 +475,16 @@ def test_main_returns_zero_on_keyboard_interrupt(
     sampler = _FakeSampler([first, KeyboardInterrupt()])
     monkeypatch.setattr(main_mod, "Sampler", lambda config, client: sampler)
 
-    rc = main_mod.main(["--output", str(out), "--interval", "0.001"])
+    rc = main_mod.main(
+        [
+            "--output",
+            str(out),
+            "--requests-output",
+            str(tmp_path / "requests.jsonl"),
+            "--interval",
+            "0.001",
+        ]
+    )
 
     assert rc == 0  # belt-and-braces: KI is caught around the loop, not propagated
     lines = out.read_text(encoding="utf-8").splitlines()

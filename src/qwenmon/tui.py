@@ -2,26 +2,33 @@
 
 Textual is imported here and ONLY here (ADR 0003); the daemon core stays
 stdlib-only. This module never writes to the JSONL log — ADR 0002 governs
-logging, and the TUI is display-only.
+logging, and the TUI is display-only; its single file write is one small
+theme config (``$XDG_CONFIG_HOME/qwenmon/tui-theme``, defaulting to
+``~/.config/qwenmon/tui-theme``) so the picked theme survives restarts.
 
 Layout: full-bleed chrome — a Textual ``Header`` whose subtitle carries the
 sample timestamp and metrics status hugs the top edge, a Textual ``Footer``
-rendering the quit binding and the live refresh interval (``i`` opens a modal
-picker over the fixed presets) hugs the bottom edge; between them a padded
+rendering the quit binding, the live refresh interval (``i`` opens a modal
+picker over the fixed presets), and the live theme name (``t`` opens a modal
+picker over all built-in themes) hugs the bottom edge; between them a padded
 content wrapper holds the dashboard body: a top row with the GPU panel and the
 CPU/RAM/swap System panel side by side, and a full-width llama-server panel
-below (model line plus 60-sample sparklines). Each section panel is framed
+below (model line, phase, live rates, context bar, per-slot rows, plus
+60-sample sparklines). Each section panel is framed
 (rounded, ``$primary``) with its title centered in the top border.
 """
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
+import os
 import threading
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
-from typing import Protocol
+from pathlib import Path
+from typing import Any, Protocol
 from urllib.parse import urlparse
 
 from textual import work
@@ -32,11 +39,16 @@ from textual.screen import ModalScreen
 from textual.widgets import Footer, Header, OptionList, Sparkline, Static
 
 from qwenmon.config import Config, parse_args
-from qwenmon.metrics import MetricsClient, fetch_model_name
+from qwenmon.llm import (
+    RequestSummary,
+    SlotsClient,
+    SlotState,
+    fetch_model_name,
+    fetch_server_info,
+)
 from qwenmon.sampler import Sample, Sampler
 
 _NA = "n/a"
-_WORKING = "working…"
 _BAR_WIDTH = 10
 _BAR_FILLED = "█"
 _BAR_EMPTY = "░"
@@ -46,17 +58,32 @@ _INTERVAL_SLICE = 0.25
 
 
 class _TuiSampler(Protocol):
-    """The single method the TUI needs from a sampler.
+    """The methods the TUI needs from a sampler.
 
     ``Sampler`` satisfies this structurally; tests inject fakes.
     """
 
     def collect_sample(self, now_utc: datetime) -> Sample: ...
 
+    def drain_requests(self) -> tuple[RequestSummary, ...]: ...
+
 
 def _utc_now() -> datetime:
     """Default clock: current time as an aware UTC datetime."""
     return datetime.now(UTC)
+
+
+def _default_theme_path() -> Path:
+    """Theme config file: ``$XDG_CONFIG_HOME/qwenmon/tui-theme``.
+
+    Defaults to ``~/.config/qwenmon/tui-theme`` when ``XDG_CONFIG_HOME`` is
+    unset. Resolved lazily at use time (not import time) so tests can inject
+    their own path.
+    """
+    xdg = os.environ.get("XDG_CONFIG_HOME")
+    if xdg:
+        return Path(xdg) / "qwenmon" / "tui-theme"
+    return Path.home() / ".config" / "qwenmon" / "tui-theme"
 
 
 def format_bytes(value: int | None) -> str:
@@ -123,54 +150,64 @@ def _mem_used_bytes(sample: Sample) -> int | None:
     return sample.mem_total_bytes - sample.mem_available_bytes
 
 
+def _context_usage(sample: Sample) -> tuple[int | None, int | None]:
+    """Context tokens and ``ctx_size`` of the slot holding the MOST context.
+
+    ``None`` when no slot carries context tokens (None/empty slots, or every
+    ``context_tokens`` missing); ``ctx_size`` may still be ``None`` when the
+    payload omitted that field.
+    """
+    candidates = [slot for slot in (sample.slots or ()) if slot.context_tokens is not None]
+    if not candidates:
+        return (None, None)
+    busiest = max(candidates, key=lambda slot: slot.context_tokens or 0)
+    return (busiest.context_tokens, busiest.ctx_size)
+
+
 def _is_busy(sample: Sample) -> bool:
-    """True when the ``requests_processing`` gauge shows more than zero in-flight requests."""
-    busy = sample.requests_processing
+    """True when the ``busy_slots`` count shows more than zero in-flight requests."""
+    busy = sample.busy_slots
     return busy is not None and busy > 0
 
 
 def _metrics_status(sample: Sample) -> str:
     """Derive the metrics-endpoint status line: ``unreachable``, ``ok · busy (N)`` or ``ok · idle``.
 
-    ``unreachable`` when none of the four LLM delta fields (tokens/sec, prompt
-    tokens/sec, prompt Δ, predicted Δ) is present. Otherwise the endpoint is
-    reachable: ``ok · busy (N)`` when the ``requests_processing`` gauge shows
-    more than zero in-flight requests, else ``ok · idle``.
-
-    First-tick caveat: ``Sampler`` computes deltas against its previous scrape,
-    so the very first sample after start always carries ``None`` deltas even
-    when the endpoint is reachable; the status line may briefly read
-    ``unreachable`` until the second tick.
+    Reachability comes solely from ``busy_slots``: ``unreachable`` when it is
+    ``None`` (no successful ``/slots`` poll yet — including the very first
+    tick), else ``ok · busy (N)`` when the count shows more than zero
+    in-flight requests, else ``ok · idle``. The delta fields are NOT
+    reachability evidence: the first poll of a task carries ``None`` deltas
+    even on a confirmed-reachable endpoint.
     """
-    fields = (
-        sample.tokens_per_second,
-        sample.prompt_tokens_per_second,
-        sample.prompt_tokens_delta,
-        sample.predicted_tokens_delta,
-    )
-    if not any(value is not None for value in fields):
+    if sample.busy_slots is None:
         return "unreachable"
     if _is_busy(sample):
-        return f"ok · busy ({sample.requests_processing})"
+        return f"ok · busy ({sample.busy_slots})"
     return "ok · idle"
 
 
-def _format_rate(value: float | None, busy: bool) -> str:
-    """Format an LLM rate readout with the busy placeholder rule.
+def _format_rate(value: float | None) -> str:
+    """Format an LLM rate readout with two decimals; ``None`` renders as ``n/a``.
 
-    ``None`` (endpoint unreachable or field missing) renders as ``n/a``. When
-    the server is busy (``requests_processing > 0``) and the rate is exactly
-    0.0, render ``working…``: on this llama-server build the consumed counters
-    AND the time accumulators flush only at phase completion, so no live
-    mid-generation rate exists in ``/metrics`` and ``0.00`` would be a lie.
-    Flush ticks carry the true accumulator-normalized rate and render as-is.
-    Idle + 0.0 renders ``0.00`` — honest, nothing in flight.
+    The rate is rendered as-is: ``/slots`` deltas are live per-poll
+    observations, so a 0.0 rate between flushes is real data, not a stale
+    counter needing a placeholder.
     """
     if value is None:
         return _NA
-    if busy and value == 0.0:
-        return _WORKING
     return f"{value:.2f}"
+
+
+def _avg(history: deque[float]) -> str:
+    """Mean of the window's rates with two decimals; an empty window renders ``n/a``.
+
+    The history deques only ever contain non-None values (failed sources are
+    skipped, never zero), so the mean is over observed rates only.
+    """
+    if not history:
+        return _NA
+    return _format_rate(sum(history) / len(history))
 
 
 def _format_delta(value: int | None) -> str:
@@ -178,6 +215,48 @@ def _format_delta(value: int | None) -> str:
     if value is None:
         return _NA
     return f"{value:+d}"
+
+
+def _model_line(name: str | None, props: dict[str, Any] | None) -> str:
+    """Model line from the fetched name and ``/props`` parts, joined with `` · ``.
+
+    Parts in order: model name, quant (``model_ftype``), build (``build_info``),
+    and ``ctx <n_ctx>`` (``default_generation_settings.n_ctx``). Missing parts
+    are skipped (defensively: only non-empty strings and non-bool ints count);
+    when every part is missing the line renders as plain ``n/a``.
+    """
+    parts: list[str] = []
+    if name:
+        parts.append(name)
+    if props:
+        quant = props.get("model_ftype")
+        if isinstance(quant, str) and quant:
+            parts.append(quant)
+        build = props.get("build_info")
+        if isinstance(build, str) and build:
+            parts.append(build)
+        settings = props.get("default_generation_settings")
+        if isinstance(settings, dict):
+            n_ctx = settings.get("n_ctx")
+            if isinstance(n_ctx, int) and not isinstance(n_ctx, bool):
+                parts.append(f"ctx {n_ctx}")
+    if not parts:
+        return _NA
+    return "Model   " + " · ".join(parts)
+
+
+def _format_slot_row(slot: SlotState) -> str:
+    """One per-slot line: id · phase · context/ctx_size · decoded · cached.
+
+    Missing integers render as ``n/a`` via ``_format_int`` (defensive parsing
+    means any field may be absent across llama.cpp builds).
+    """
+    return (
+        f"slot {slot.id} · {slot.phase} · "
+        f"{_format_int(slot.context_tokens)}/{_format_int(slot.ctx_size)} · "
+        f"dec {_format_int(slot.decoded_tokens)} · "
+        f"cache {_format_int(slot.cached_tokens)}"
+    )
 
 
 def _format_sample_time(sample: Sample) -> str:
@@ -190,10 +269,10 @@ def _format_sample_time(sample: Sample) -> str:
     return f"{sample.timestamp:%H:%M:%S} UTC"
 
 
-def _server_label(metrics_url: str) -> str:
-    """LLM panel heading derived from the metrics URL, e.g. ``llama-server (:8080)``."""
+def _server_label(server_url: str) -> str:
+    """LLM panel heading derived from the server URL, e.g. ``llama-server (:8080)``."""
     try:
-        port = urlparse(metrics_url).port
+        port = urlparse(server_url).port
     except ValueError:
         port = None
     if port is not None:
@@ -253,6 +332,57 @@ class IntervalPicker(ModalScreen[float | None]):
         self.dismiss(_INTERVAL_PRESETS[event.option_index])
 
 
+class ThemePicker(ModalScreen[str | None]):
+    """Modal panel picking a theme from all the built-in Textual themes.
+
+    Dismisses with the chosen theme name, or ``None`` on cancel (escape).
+    ``on_mount`` pre-highlights the current theme when it is among the
+    offered names; otherwise the OptionList default stands. Selecting an
+    option (keyboard enter or mouse click — both post ``OptionSelected``)
+    dismisses with that theme's name.
+    """
+
+    BINDINGS = [Binding("escape", "dismiss", "Cancel", priority=True)]
+
+    CSS = """
+    ThemePicker {
+        align: center middle;
+    }
+    #theme-panel {
+        width: auto;
+        height: auto;
+        border: round $primary;
+        border-title-align: center;
+        border-title-color: $text;
+        padding: 0 2;
+    }
+    """
+
+    def __init__(self, current: str, themes: Sequence[str]) -> None:
+        super().__init__()
+        self._current = current
+        self._themes = themes
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="theme-panel"):
+            yield OptionList(*self._themes, id="theme-options")
+            yield Static("↑↓ choose · enter set · esc cancel", id="theme-hint")
+
+    def on_mount(self) -> None:
+        self.query_one("#theme-panel").border_title = "Theme"
+        try:
+            index = self._themes.index(self._current)
+        except ValueError:
+            # Current theme not among the offered names: leave the OptionList
+            # default highlight untouched.
+            return
+        self.query_one("#theme-options", OptionList).highlighted = index
+
+    def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
+        """An option was chosen (enter or click): dismiss with its theme name."""
+        self.dismiss(self._themes[event.option_index])
+
+
 class QwenmonTui(App):
     """Framed dashboard: Header chrome, GPU | System panels, llama-server panel,
     Footer chrome.
@@ -262,12 +392,19 @@ class QwenmonTui(App):
     set in ``on_mount`` via ``Widget.border_title``.
 
     The ``Header`` subtitle carries the sample timestamp and metrics status
-    (via ``App.sub_title``); the ``Footer`` renders the quit binding and the
-    live refresh interval from ``BINDINGS`` — the ``i`` binding's description
-    is rewritten to ``interval: <N> s`` whenever the interval changes (see
-    ``_apply_interval_label``). The command palette hint is hidden (this app
-    has none) and the Header's wall-clock is disabled (it would misrepresent
-    the sample timestamp).
+    (via ``App.sub_title``); the ``Footer`` renders the quit binding and two
+    live labels from ``BINDINGS`` — the ``i`` binding's description is
+    rewritten to ``interval: <N> s`` whenever the interval changes (see
+    ``_apply_interval_label``), and the ``t`` binding's to ``theme: <name>``
+    whenever the theme changes (see ``_apply_theme``). The command palette
+    hint is hidden (this app has none) and the Header's wall-clock is
+    disabled (it would misrepresent the sample timestamp).
+
+    The theme persists across restarts: ``on_mount`` restores the saved name
+    from the theme config file (``_default_theme_path``; ``theme_path`` is a
+    keyword-only injection point for tests), and picking a theme writes that
+    file. It is the TUI's only write — the JSONL log is never touched, and
+    every config I/O error is swallowed so the TUI never crashes on them.
 
     A single background worker thread polls the injected sampler every
     ``self._interval`` seconds and posts each ``Sample`` to the UI thread via
@@ -281,21 +418,32 @@ class QwenmonTui(App):
     and stale or placeholder (``n/a``) fields remain on screen.
 
     An optional one-shot worker (started only when ``model_fetcher`` is not
-    ``None``) fetches the served model name once at mount and renders it on
-    the llama-server panel's model line; failures or an empty result leave the
-    ``n/a`` placeholder. ``model_fetcher`` receives the metrics URL and
-    returns ``str | None`` (production wires ``metrics.fetch_model_name``).
+    ``None``) fetches the served model name once at mount, and a second
+    one-shot worker (when ``props_fetcher`` is not ``None``) fetches the
+    ``/props`` metadata once; both run in their own worker groups so their
+    exclusivity cannot cancel the sampling worker. The model line merges both
+    results (name · quant · build · ctx); failures or empty results leave the
+    ``n/a`` placeholder. ``model_fetcher`` receives the server URL and returns
+    ``str | None`` (production wires ``llm.fetch_model_name``);
+    ``props_fetcher`` receives the server URL and returns ``dict | None``
+    (production wires ``llm.fetch_server_info``).
 
     Sparkline history (tokens/s, prompt tok/s, GPU util, CPU) is
     appended on the UI thread inside ``_apply_sample`` — a single
     writer, no locking. Bounded
     ``deque`` objects cap the history at ``_HISTORY_WINDOW`` samples. ``None``
     source values are skipped: a failed source is not zero activity and must
-    not become a history point. Sparklines carry raw values — 0.0 during a
-    frozen tick is real data (the burst pattern is the point); the
-    ``working…`` placeholder applies only to the numeric readouts. VRAM and
-    RAM are not sparklines: their rows render a live block bar (``_bar``)
-    of the derived used/total percent.
+    not become a history point. The tokens/s and prompt/s rows additionally
+    render this window's mean beside the live rate as ``(avg N)``. Sparklines
+    carry raw values — 0.0 during a frozen tick is real data (the burst
+    pattern is the point). VRAM and RAM are not sparklines: their rows render
+    a live block bar (``_bar``) of the derived used/total percent, as does the
+    llama panel's context row (context tokens vs the busiest slot's
+    ``ctx_size``).
+
+    The sampling worker also drains the sampler's completed-request buffer
+    every tick and drops the summaries: the TUI is display-only and never
+    writes them, and draining keeps the ``Sampler`` buffer bounded.
     """
 
     TITLE = "qwenmon"
@@ -303,6 +451,7 @@ class QwenmonTui(App):
     BINDINGS = [
         Binding("q", "quit", "Quit", priority=True),
         Binding("i", "show_interval_picker", "interval", priority=True),
+        Binding("t", "show_theme_picker", "theme", priority=True),
     ]
 
     CSS = """
@@ -367,18 +516,29 @@ class QwenmonTui(App):
         config: Config,
         sampler: _TuiSampler,
         model_fetcher: Callable[[str], str | None] | None = None,
+        props_fetcher: Callable[[str], dict[str, Any] | None] | None = None,
         clock: Callable[[], datetime] | None = None,
+        *,
+        theme_path: Path | None = None,
     ) -> None:
         super().__init__()
         self._config = config
         self._sampler = sampler
         self._model_fetcher = model_fetcher
+        self._props_fetcher = props_fetcher
         self._clock: Callable[[], datetime] = clock if clock is not None else _utc_now
         self._sample: Sample | None = None
+        # One-shot fetch results merged into the model line; None means the
+        # fetch has not landed (or failed) — the line renders the other parts.
+        self._model_name: str | None = None
+        self._props: dict[str, Any] | None = None
         # Mutable runtime interval: starts at config.interval (may be
         # off-preset) and is rewritten by the picker on the UI thread; the
         # sampling worker only reads it (GIL-atomic float, no lock).
         self._interval: float = config.interval
+        # Theme config file for persistence; None means the default path is
+        # resolved lazily at use time (tests inject their own).
+        self._theme_path = theme_path
         self._stop = threading.Event()
         self._gpu_util_history: deque[float] = deque(maxlen=_HISTORY_WINDOW)
         self._tokens_history: deque[float] = deque(maxlen=_HISTORY_WINDOW)
@@ -402,13 +562,17 @@ class QwenmonTui(App):
                     yield Static(_NA, id="swap")
             with Vertical(id="llm-panel"):
                 yield Static(_NA, id="model")
+                yield Static(_NA, id="phase")
                 yield Static(_NA, id="tokens")
                 yield self._sparkline_row("spark-tokens")
                 yield Static(_NA, id="prompt-tokens")
                 yield self._sparkline_row("spark-prompt-tokens")
+                yield Static(_NA, id="ctx")
+                yield Static(_NA, id="cache")
                 with Horizontal(id="delta-row"):
                     yield Static(_NA, id="prompt-delta")
                     yield Static(_NA, id="predicted-delta")
+                yield Static("", id="slots")
         yield Footer(show_command_palette=False)
 
     @staticmethod
@@ -423,21 +587,27 @@ class QwenmonTui(App):
     def on_mount(self) -> None:
         self.query_one("#gpu-panel", Vertical).border_title = "GPU"
         self.query_one("#system-panel", Vertical).border_title = "System"
-        self.query_one("#llm-panel", Vertical).border_title = _server_label(
-            self._config.metrics_url
-        )
+        self.query_one("#llm-panel", Vertical).border_title = _server_label(self._config.server_url)
         self._apply_interval_label()
         self._sampling_loop()
         if self._model_fetcher is not None:
             self._load_model()
+        if self._props_fetcher is not None:
+            self._load_props()
+        self._restore_theme()
+        self._set_binding_description("show_theme_picker", f"theme: {self.theme}")
 
     def _apply_interval_label(self) -> None:
-        """Rewrite the ``i`` binding's Footer description to the live interval.
+        """Rewrite the ``i`` binding's Footer description to the live interval."""
+        self._set_binding_description("show_interval_picker", f"interval: {self._interval:g} s")
+
+    def _set_binding_description(self, action: str, label: str) -> None:
+        """Rewrite the Footer description of the runtime binding with ``action``.
 
         Replaces the entry in the app's runtime bindings map (matched by
         action, not key) with ``dataclasses.replace(binding, description=...)``
         — ``Binding`` is a frozen dataclass — then publishes
-        ``Screen.refresh_bindings`` on EVERY screen in the stack: the picker's
+        ``Screen.refresh_bindings`` on EVERY screen in the stack: a picker's
         dismiss callback runs before the pop, so refreshing only ``self.screen``
         could target the modal screen and be lost. The signal chain (Textual
         8.2) is ``refresh_bindings`` → ``bindings_updated_signal`` →
@@ -445,10 +615,9 @@ class QwenmonTui(App):
         from ``screen.active_bindings`` (which merges the app bindings). Key
         dispatch is unaffected: same key/action, only the description changes.
         """
-        label = f"interval: {self._interval:g} s"
         for _key, bindings in self._bindings.key_to_bindings.items():
             for index, binding in enumerate(bindings):
-                if binding.action == "show_interval_picker":
+                if binding.action == action:
                     bindings[index] = dataclasses.replace(binding, description=label)
         for screen in self.screen_stack:
             screen.refresh_bindings()
@@ -464,6 +633,53 @@ class QwenmonTui(App):
         self._interval = seconds
         self._apply_interval_label()
 
+    def action_show_theme_picker(self) -> None:
+        """Open the theme picker modal; apply its result when dismissed."""
+        self.push_screen(
+            ThemePicker(self.theme, sorted(self.available_themes)), callback=self._apply_theme
+        )
+
+    def _apply_theme(self, name: str | None) -> None:
+        """Picker dismiss callback: ``None`` (escape) is a no-op, else switch theme.
+
+        The name is validated against ``available_themes`` defensively (the
+        picker only offers valid names, but Textual raises ``InvalidThemeError``
+        on unknown assignment). The choice is persisted best-effort: every
+        filesystem error is swallowed — the TUI never crashes on config I/O.
+        """
+        if name is None:
+            return
+        if name not in self.available_themes:
+            return
+        self.theme = name
+        self._set_binding_description("show_theme_picker", f"theme: {name}")
+        self._save_theme(name)
+
+    def _restore_theme(self) -> None:
+        """Restore the saved theme at mount; any problem leaves the default standing.
+
+        Reads the theme config file, strips the content, and assigns
+        ``self.theme`` only when the name is a known theme. Anything else
+        (missing file, unreadable file, garbage, unknown name) leaves
+        Textual's own default resolution untouched — which naturally respects
+        ``TEXTUAL_THEME`` (the ``theme`` reactive's default). All read errors
+        are swallowed: the TUI never crashes on config I/O.
+        """
+        path = self._theme_path if self._theme_path is not None else _default_theme_path()
+        try:
+            name = path.read_text().strip()
+        except (OSError, UnicodeDecodeError):
+            return
+        if name in self.available_themes:
+            self.theme = name
+
+    def _save_theme(self, name: str) -> None:
+        """Persist the chosen theme name; every filesystem error is swallowed."""
+        path = self._theme_path if self._theme_path is not None else _default_theme_path()
+        with contextlib.suppress(OSError):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(f"{name}\n")
+
     @work(thread=True, exclusive=True, group="model")
     def _load_model(self) -> None:
         """One-shot worker: fetch the served model name and post it to the UI.
@@ -478,7 +694,7 @@ class QwenmonTui(App):
         if fetcher is None:
             return
         try:
-            name = fetcher(self._config.metrics_url)
+            name = fetcher(self._config.server_url)
         except Exception:
             return
         if not name:
@@ -489,13 +705,50 @@ class QwenmonTui(App):
             # The app is shutting down; drop the result quietly.
             return
 
+    @work(thread=True, exclusive=True, group="props")
+    def _load_props(self) -> None:
+        """One-shot worker: fetch the ``/props`` metadata and post it to the UI.
+
+        Same pattern as ``_load_model``: own worker group, all failures
+        (raising fetcher, ``None``, empty dict) leave the model line's props
+        parts skipped, and every exception is swallowed so the app never
+        crashes on metadata.
+        """
+        fetcher = self._props_fetcher
+        if fetcher is None:
+            return
+        try:
+            props = fetcher(self._config.server_url)
+        except Exception:
+            return
+        if not props:
+            return
+        try:
+            self.call_from_thread(self._apply_props, props)
+        except Exception:
+            # The app is shutting down; drop the result quietly.
+            return
+
     def _apply_model_name(self, name: str) -> None:
-        """UI-thread callback: render the fetched model name on the model line."""
-        self.query_one("#model", Static).update(f"Model   {name}")
+        """UI-thread callback: store the fetched name and re-render the model line."""
+        self._model_name = name
+        self._render_model_line()
+
+    def _apply_props(self, props: dict[str, Any]) -> None:
+        """UI-thread callback: store the fetched ``/props`` payload and re-render."""
+        self._props = props
+        self._render_model_line()
+
+    def _render_model_line(self) -> None:
+        """Merge the one-shot fetch results into the model line (``n/a`` if all missing)."""
+        self.query_one("#model", Static).update(_model_line(self._model_name, self._props))
 
     @work(thread=True, exclusive=True)
     def _sampling_loop(self) -> None:
         """Poll the sampler until shutdown; failures degrade to placeholder fields.
+
+        Every tick also drains the sampler's completed-request buffer and
+        drops the summaries (display-only TUI; keeps the buffer bounded).
 
         Waits in slices of at most ``_INTERVAL_SLICE`` seconds so an interval
         change picked in the UI applies promptly without restarting the worker
@@ -514,6 +767,11 @@ class QwenmonTui(App):
                 sample = self._sampler.collect_sample(self._clock())
             except Exception:
                 sample = None
+            # Display-only: drop the completed-request summaries every tick
+            # (even on a collect failure) so the Sampler's buffer stays
+            # bounded — the TUI never writes them anywhere.
+            with contextlib.suppress(Exception):
+                self._sampler.drain_requests()
             if sample is not None:
                 try:
                     self.call_from_thread(self._apply_sample, sample)
@@ -571,21 +829,33 @@ class QwenmonTui(App):
         sample = self._sample
         if sample is None:
             return
-        busy = _is_busy(sample)
         vram_used = format_bytes(sample.vram_used_bytes)
         vram_total = format_bytes(sample.vram_total_bytes)
         vram_percent = _ratio_percent(sample.vram_used_bytes, sample.vram_total_bytes)
         ram_used_bytes = _mem_used_bytes(sample)
         ram_percent = _ratio_percent(ram_used_bytes, sample.mem_total_bytes)
         ram_used = format_bytes(ram_used_bytes)
+        ctx_used, ctx_total = _context_usage(sample)
+        if ctx_used is None:
+            ctx_line = f"Ctx    {_NA}"
+        else:
+            ctx_percent = _ratio_percent(ctx_used, ctx_total)
+            ctx_line = (
+                f"Ctx    {_bar(ctx_percent)}  {_format_int(ctx_used)}/{_format_int(ctx_total)}"
+            )
         lines = {
             "gpu-util": f"Load   {format_percent(sample.gpu_util_percent)}",
             "vram": f"VRAM   {_bar(vram_percent)}  {vram_used}/{vram_total}",
             "gpu-temp": f"Temp   {format_float(sample.gpu_temp_celsius, 1)} °C",
             "fan": f"Fan    {_format_int(sample.fan_rpm)} RPM · "
             f"{format_percent(sample.fan_percent)}",
-            "tokens": f"tokens/s   {_format_rate(sample.tokens_per_second, busy)}",
-            "prompt-tokens": f"prompt/s   {_format_rate(sample.prompt_tokens_per_second, busy)}",
+            "phase": f"Phase  {sample.llm_phase or _NA}",
+            "tokens": f"tokens/s   {_format_rate(sample.tokens_per_second)}"
+            f"  (avg {_avg(self._tokens_history)})",
+            "prompt-tokens": f"prompt/s   {_format_rate(sample.prompt_tokens_per_second)}"
+            f"  (avg {_avg(self._prompt_tokens_history)})",
+            "ctx": ctx_line,
+            "cache": f"Cache  {_format_delta(sample.cached_tokens_delta)}",
             "prompt-delta": f"Δ prompt {_format_delta(sample.prompt_tokens_delta)}",
             "predicted-delta": f"Δ gen {_format_delta(sample.predicted_tokens_delta)}",
             "cpu": f"CPU {format_percent(sample.cpu_percent)}",
@@ -595,7 +865,18 @@ class QwenmonTui(App):
         }
         for field_id, line in lines.items():
             self.query_one(f"#{field_id}", Static).update(line)
+        self._refresh_slots(sample.slots)
         self.sub_title = f"{_format_sample_time(sample)} · {_metrics_status(sample)}"
+
+    def _refresh_slots(self, slots: tuple[SlotState, ...] | None) -> None:
+        """Repaint the per-slot rows; None/empty slots render no rows at all."""
+        widget = self.query_one("#slots", Static)
+        if not slots:
+            widget.update("")
+            widget.display = False
+            return
+        widget.update("\n".join(_format_slot_row(slot) for slot in slots))
+        widget.display = True
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -605,8 +886,13 @@ def main(argv: list[str] | None = None) -> int:
     the TUI only displays live samples and never writes to the JSONL log.
     """
     cfg = parse_args(argv)
-    sampler = Sampler(cfg, MetricsClient())
-    QwenmonTui(cfg, sampler, model_fetcher=fetch_model_name).run()
+    sampler = Sampler(cfg, SlotsClient())
+    QwenmonTui(
+        cfg,
+        sampler,
+        model_fetcher=fetch_model_name,
+        props_fetcher=fetch_server_info,
+    ).run()
     return 0
 
 

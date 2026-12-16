@@ -6,24 +6,34 @@ fake and the app runs through Textual's ``run_test()`` pilot inside
 """
 
 import asyncio
+import dataclasses
+from collections import deque
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 import pytest
 from textual.containers import Vertical
 from textual.widgets import Footer, Header, OptionList, Sparkline, Static
 
 from qwenmon.config import Config
+from qwenmon.llm import RequestSummary, SlotState
 from qwenmon.sampler import Sample
 from qwenmon.tui import (
     _HISTORY_WINDOW,
     QwenmonTui,
+    ThemePicker,
+    _avg,
     _bar,
+    _context_usage,
     _format_delta,
     _format_rate,
     _format_sample_time,
+    _format_slot_row,
     _is_busy,
     _metrics_status,
+    _model_line,
     _server_label,
     format_bytes,
     format_float,
@@ -31,6 +41,31 @@ from qwenmon.tui import (
 )
 
 _SAMPLE_TIMESTAMP = datetime(2026, 12, 14, 12, 0, 0, tzinfo=UTC)
+
+_SLOT_DECODE = SlotState(
+    id=0,
+    processing=True,
+    phase="decode",
+    task_id=42,
+    context_tokens=429,
+    prompt_processed=33,
+    cached_tokens=128,
+    decoded_tokens=396,
+    remaining_tokens=104,
+    ctx_size=2048,
+)
+_SLOT_IDLE = SlotState(
+    id=1,
+    processing=False,
+    phase="idle",
+    task_id=41,
+    context_tokens=512,
+    prompt_processed=512,
+    cached_tokens=0,
+    decoded_tokens=0,
+    remaining_tokens=0,
+    ctx_size=2048,
+)
 
 
 def _fixed_sample(**overrides: object) -> Sample:
@@ -51,7 +86,10 @@ def _fixed_sample(**overrides: object) -> Sample:
         "prompt_tokens_per_second": 409.6,
         "prompt_tokens_delta": 512,
         "predicted_tokens_delta": 2048,
-        "requests_processing": 2,
+        "busy_slots": 2,
+        "llm_phase": "decode",
+        "cached_tokens_delta": 128,
+        "slots": (_SLOT_DECODE, _SLOT_IDLE),
     }
     base.update(overrides)
     return Sample(**base)
@@ -74,7 +112,10 @@ def _all_none_sample(**overrides: object) -> Sample:
         "prompt_tokens_per_second": None,
         "prompt_tokens_delta": None,
         "predicted_tokens_delta": None,
-        "requests_processing": None,
+        "busy_slots": None,
+        "llm_phase": None,
+        "cached_tokens_delta": None,
+        "slots": None,
     }
     fields.update(overrides)
     return _fixed_sample(**fields)
@@ -86,10 +127,15 @@ class _FixedSampler:
     def __init__(self, sample: Sample) -> None:
         self._sample = sample
         self.calls = 0
+        self.drain_calls = 0
 
     def collect_sample(self, now_utc: datetime) -> Sample:
         self.calls += 1
         return self._sample
+
+    def drain_requests(self) -> tuple[RequestSummary, ...]:
+        self.drain_calls += 1
+        return ()
 
 
 class _RaisingSampler:
@@ -97,11 +143,16 @@ class _RaisingSampler:
 
     def __init__(self) -> None:
         self.calls = 0
+        self.drain_calls = 0
 
     def collect_sample(self, now_utc: datetime) -> Sample:
         self.calls += 1
         msg = "simulated source failure"
         raise RuntimeError(msg)
+
+    def drain_requests(self) -> tuple[RequestSummary, ...]:
+        self.drain_calls += 1
+        return ()
 
 
 def _config(tmp_path: Path, interval: float = 0.01) -> Config:
@@ -112,9 +163,10 @@ def _config(tmp_path: Path, interval: float = 0.01) -> Config:
     the worker thread.
     """
     return Config(
-        metrics_url="http://localhost:8080/metrics",
+        server_url="http://localhost:8080",
         interval=interval,
         output=tmp_path / "qwenmon.jsonl",
+        requests_output=tmp_path / "qwenmon-requests.jsonl",
         gpu_path=tmp_path / "gpu",
     )
 
@@ -191,6 +243,11 @@ def test_dashboard_renders_all_fields(tmp_path: Path) -> None:
             assert "409.60" in _field_text(app, "prompt-tokens")
             assert "512" in _field_text(app, "prompt-delta")
             assert "2048" in _field_text(app, "predicted-delta")
+            assert _field_text(app, "phase") == "Phase  decode"
+            # Busiest slot is the idle one (512 > 429): 512/2048 = 25%.
+            assert _field_text(app, "ctx") == "Ctx    ██░░░░░░░░  512/2048"
+            assert _field_text(app, "cache") == "Cache  +128"
+            assert "slot 0 · decode · 429/2048 · dec 396 · cache 128" in _field_text(app, "slots")
             # system strip
             assert "12.5%" in _field_text(app, "cpu")
             assert "7.8 GiB" in _field_text(app, "ram")
@@ -225,13 +282,21 @@ def test_all_none_sample_renders_na(tmp_path: Path) -> None:
                 "cpu",
                 "ram",
                 "swap",
+                "phase",
                 "tokens",
                 "prompt-tokens",
+                "ctx",
+                "cache",
                 "prompt-delta",
                 "predicted-delta",
             ):
                 text = _field_text(app, field_id)
                 assert "n/a" in text, f"{field_id} should render n/a, got {text!r}"
+            # The rate rows render n/a for the live rate AND the empty window.
+            assert _field_text(app, "tokens") == "tokens/s   n/a  (avg n/a)"
+            assert _field_text(app, "prompt-tokens") == "prompt/s   n/a  (avg n/a)"
+            # No slots in an all-None sample: no slot rows at all.
+            assert _field_text(app, "slots") == ""
             # The timestamp is always present, even in an all-None sample.
             assert "12:00:00 UTC" in app.sub_title
             assert app.is_running
@@ -239,30 +304,57 @@ def test_all_none_sample_renders_na(tmp_path: Path) -> None:
     asyncio.run(scenario())
 
 
-def test_busy_zero_rate_renders_working(tmp_path: Path) -> None:
-    """Busy server with 0.0 rates shows ``working…`` — 0.00 would be a lie."""
+def test_tick_one_status_busy_with_none_deltas(tmp_path: Path) -> None:
+    """Reachability comes from ``busy_slots``, not the deltas: tick 1 is ``ok · busy``.
+
+    The first poll of a task carries ``None`` deltas on a confirmed-reachable
+    endpoint; the status line must already read ``ok · busy (1)`` there.
+    """
     sample = _fixed_sample(
-        tokens_per_second=0.0, prompt_tokens_per_second=0.0, requests_processing=1
+        tokens_per_second=None,
+        prompt_tokens_per_second=None,
+        prompt_tokens_delta=None,
+        predicted_tokens_delta=None,
+        busy_slots=1,
+        llm_phase="prefill",
     )
     sampler = _FixedSampler(sample)
 
     async def scenario() -> None:
         app = QwenmonTui(_config(tmp_path), sampler)
         async with app.run_test() as pilot:
-            await _wait_until(lambda: "working…" in _field_text(app, "tokens"))
+            await _wait_until(lambda: "ok · busy (1)" in app.sub_title)
             await pilot.pause()
-            assert "working…" in _field_text(app, "tokens")
-            assert "working…" in _field_text(app, "prompt-tokens")
             assert app.sub_title == "12:00:00 UTC · ok · busy (1)"
+            assert "unreachable" not in app.sub_title
+            # The rates are None on tick 1 → n/a (never a placeholder); the
+            # window is empty too, so the mean renders n/a as well.
+            assert _field_text(app, "tokens") == "tokens/s   n/a  (avg n/a)"
+            assert "prefill" in _field_text(app, "phase")
 
     asyncio.run(scenario())
 
 
-def test_idle_zero_rate_renders_zero(tmp_path: Path) -> None:
-    """Idle server with 0.0 rates shows the honest ``0.00``, never ``working…``."""
-    sample = _fixed_sample(
-        tokens_per_second=0.0, prompt_tokens_per_second=0.0, requests_processing=0
-    )
+def test_status_unreachable_when_busy_slots_missing(tmp_path: Path) -> None:
+    """``busy_slots is None`` means unreachable even when every delta is present."""
+    sample = _fixed_sample(busy_slots=None)
+    sampler = _FixedSampler(sample)
+
+    async def scenario() -> None:
+        app = QwenmonTui(_config(tmp_path), sampler)
+        async with app.run_test() as pilot:
+            await _wait_until(lambda: "unreachable" in app.sub_title)
+            await pilot.pause()
+            assert app.sub_title == "12:00:00 UTC · unreachable"
+            # The rates still render: they are display data, not status evidence.
+            assert "95.26" in _field_text(app, "tokens")
+
+    asyncio.run(scenario())
+
+
+def test_zero_rates_render_honestly(tmp_path: Path) -> None:
+    """Rates render as plain values: 0.0 is ``0.00``, never a placeholder."""
+    sample = _fixed_sample(tokens_per_second=0.0, prompt_tokens_per_second=0.0)
     sampler = _FixedSampler(sample)
 
     async def scenario() -> None:
@@ -270,64 +362,201 @@ def test_idle_zero_rate_renders_zero(tmp_path: Path) -> None:
         async with app.run_test() as pilot:
             await _wait_until(lambda: "0.00" in _field_text(app, "tokens"))
             await pilot.pause()
-            assert "0.00" in _field_text(app, "tokens")
-            assert "0.00" in _field_text(app, "prompt-tokens")
+            # A single 0.0 sample: the window holds only that value, so the
+            # mean is 0.00 too — honest data on both sides.
+            assert _field_text(app, "tokens") == "tokens/s   0.00  (avg 0.00)"
+            assert _field_text(app, "prompt-tokens") == "prompt/s   0.00  (avg 0.00)"
             assert "working…" not in _field_text(app, "tokens")
-            assert app.sub_title == "12:00:00 UTC · ok · idle"
 
     asyncio.run(scenario())
 
 
-def test_busy_flush_tick_rate_passthrough(tmp_path: Path) -> None:
-    """A busy server reporting a flush-tick rate (> 0) shows the true value."""
-    sample = _fixed_sample(
-        tokens_per_second=20.97, prompt_tokens_per_second=0.0, requests_processing=1
-    )
-    sampler = _FixedSampler(sample)
+def test_rate_rows_show_window_average(tmp_path: Path) -> None:
+    """The rate rows render the live rate plus the rolling window mean."""
+    sampler = _FixedSampler(_fixed_sample())
+
+    async def scenario() -> None:
+        # interval 3600 → the worker posts exactly one sample; further samples
+        # are fed directly on the UI thread (single writer, no race).
+        app = QwenmonTui(_config(tmp_path, interval=3600.0), sampler)
+        async with app.run_test() as pilot:
+            await _await_first_sample(app)
+            await pilot.pause()
+            # After the worker's sample the window holds only that value, and
+            # the mean equals the live rate.
+            assert _field_text(app, "tokens") == "tokens/s   95.26  (avg 95.26)"
+            assert _field_text(app, "prompt-tokens") == "prompt/s   409.60  (avg 409.60)"
+            app._apply_sample(_fixed_sample(tokens_per_second=10.0, prompt_tokens_per_second=20.0))
+            await pilot.pause()
+            app._apply_sample(_fixed_sample(tokens_per_second=20.0, prompt_tokens_per_second=40.0))
+            await pilot.pause()
+            # mean(95.26, 10.0, 20.0) = 41.75; mean(409.6, 20.0, 40.0) = 156.53.
+            assert _field_text(app, "tokens") == "tokens/s   20.00  (avg 41.75)"
+            assert _field_text(app, "prompt-tokens") == "prompt/s   40.00  (avg 156.53)"
+
+    asyncio.run(scenario())
+
+
+def test_rate_average_skips_none_rates(tmp_path: Path) -> None:
+    """A None rate never enters the window: the mean covers observed values only.
+
+    Pin against zero-filling: if None became a 0.0 history point, the second
+    assertion would read ``(avg 35.09)`` (mean of 95.26, 0.0, 10.0) instead.
+    """
+    sampler = _FixedSampler(_fixed_sample())
+
+    async def scenario() -> None:
+        # interval 3600 → the worker posts exactly one sample; further samples
+        # are fed directly on the UI thread (single writer, no race).
+        app = QwenmonTui(_config(tmp_path, interval=3600.0), sampler)
+        async with app.run_test() as pilot:
+            await _await_first_sample(app)
+            await pilot.pause()
+            # A None rate is skipped, not zeroed: the live cell renders n/a
+            # while the window mean stays the mean of the observed values.
+            app._apply_sample(_fixed_sample(tokens_per_second=None, prompt_tokens_per_second=None))
+            await pilot.pause()
+            assert _field_text(app, "tokens") == "tokens/s   n/a  (avg 95.26)"
+            assert _field_text(app, "prompt-tokens") == "prompt/s   n/a  (avg 409.60)"
+            # Next observed rate: mean(95.26, 10.0) = 52.63 over observed values.
+            app._apply_sample(_fixed_sample(tokens_per_second=10.0, prompt_tokens_per_second=20.0))
+            await pilot.pause()
+            assert _field_text(app, "tokens") == "tokens/s   10.00  (avg 52.63)"
+            assert _field_text(app, "prompt-tokens") == "prompt/s   20.00  (avg 214.80)"
+
+    asyncio.run(scenario())
+
+
+def test_phase_line(tmp_path: Path) -> None:
+    """The phase line renders ``llm_phase`` or ``n/a`` when it is missing."""
+    sampler = _FixedSampler(_fixed_sample(llm_phase="prefill"))
+
+    async def scenario() -> None:
+        # interval 3600 → the worker posts exactly one sample; further samples
+        # are fed directly on the UI thread (single writer, no race).
+        app = QwenmonTui(_config(tmp_path, interval=3600.0), sampler)
+        async with app.run_test() as pilot:
+            await _wait_until(lambda: "prefill" in _field_text(app, "phase"))
+            await pilot.pause()
+            assert _field_text(app, "phase") == "Phase  prefill"
+            # A missing phase renders n/a, never an empty label.
+            app._apply_sample(_fixed_sample(llm_phase=None))
+            await pilot.pause()
+            assert _field_text(app, "phase") == "Phase  n/a"
+
+    asyncio.run(scenario())
+
+
+def test_context_bar_and_cache_readout(tmp_path: Path) -> None:
+    """The ctx row bars the busiest slot's context; the cache row shows the signed delta."""
+    sampler = _FixedSampler(_fixed_sample())
 
     async def scenario() -> None:
         app = QwenmonTui(_config(tmp_path), sampler)
         async with app.run_test() as pilot:
-            await _wait_until(lambda: "20.97" in _field_text(app, "tokens"))
+            await _await_first_sample(app)
             await pilot.pause()
-            assert "20.97" in _field_text(app, "tokens")
-            assert "working…" not in _field_text(app, "tokens")
-            # The prompt-side rate is still a frozen 0.0 while busy.
-            assert "working…" in _field_text(app, "prompt-tokens")
+            # The busiest slot is the idle one (512 > 429 context tokens):
+            # 512/2048 = 25% → 2/10 filled cells.
+            assert _field_text(app, "ctx") == "Ctx    ██░░░░░░░░  512/2048"
+            assert _field_text(app, "cache") == "Cache  +128"
+
+    asyncio.run(scenario())
+
+
+def test_context_bar_na_edges() -> None:
+    """The ctx bar renders ``n/a`` when no slot carries context tokens."""
+    assert _context_usage(_fixed_sample(slots=None)) == (None, None)
+    assert _context_usage(_fixed_sample(slots=())) == (None, None)
+    no_context = SlotState(
+        id=0,
+        processing=False,
+        phase="idle",
+        task_id=None,
+        context_tokens=None,
+        prompt_processed=None,
+        cached_tokens=None,
+        decoded_tokens=None,
+        remaining_tokens=None,
+        ctx_size=2048,
+    )
+    assert _context_usage(_fixed_sample(slots=(no_context,))) == (None, None)
+    # The busiest slot wins regardless of order; a missing ctx_size stays None.
+    no_size = dataclasses.replace(_SLOT_DECODE, ctx_size=None, context_tokens=9000)
+    assert _context_usage(_fixed_sample(slots=(_SLOT_IDLE, no_size))) == (9000, None)
+
+
+def test_slot_rows(tmp_path: Path) -> None:
+    """One row per slot renders id · phase · context/ctx_size · decoded · cached."""
+    sampler = _FixedSampler(_fixed_sample())
+
+    async def scenario() -> None:
+        # interval 3600 → the worker posts exactly one sample; the empty-slot
+        # samples are fed directly on the UI thread (single writer, no race).
+        app = QwenmonTui(_config(tmp_path, interval=3600.0), sampler)
+        async with app.run_test() as pilot:
+            await _await_first_sample(app)
+            await pilot.pause()
+            assert _field_text(app, "slots") == (
+                "slot 0 · decode · 429/2048 · dec 396 · cache 128\n"
+                "slot 1 · idle · 512/2048 · dec 0 · cache 0"
+            )
+            # Empty and None slots render no rows at all.
+            for empty in ((), None):
+                app._apply_sample(_fixed_sample(slots=empty))
+                await pilot.pause()
+                assert _field_text(app, "slots") == ""
+
+    asyncio.run(scenario())
+
+
+def test_worker_drains_requests_every_tick(tmp_path: Path) -> None:
+    """The tick worker drains the sampler's request buffer every tick (drops results)."""
+    sampler = _FixedSampler(_fixed_sample())
+
+    async def scenario() -> None:
+        app = QwenmonTui(_config(tmp_path), sampler)
+        async with app.run_test() as pilot:
+            await _wait_until(lambda: sampler.calls >= 2)
+            await pilot.pause()
+            assert sampler.drain_calls >= 2
+            assert app.is_running
 
     asyncio.run(scenario())
 
 
 def test_metrics_status_variants() -> None:
-    """The status line distinguishes busy, idle, and unreachable endpoints."""
+    """The status line derives purely from ``busy_slots``: busy, idle, unreachable."""
     assert _metrics_status(_fixed_sample()) == "ok · busy (2)"
-    assert _metrics_status(_fixed_sample(requests_processing=0)) == "ok · idle"
-    assert _metrics_status(_fixed_sample(requests_processing=None)) == "ok · idle"
+    assert _metrics_status(_fixed_sample(busy_slots=0)) == "ok · idle"
+    # Reachability is exactly ``busy_slots is not None`` — deltas are no evidence.
+    assert _metrics_status(_fixed_sample(busy_slots=None)) == "unreachable"
     assert _metrics_status(_all_none_sample()) == "unreachable"
-    # unreachable wins over a busy gauge: without any delta field there is
-    # no confirmed scrape to report activity from.
-    assert _metrics_status(_all_none_sample(requests_processing=1)) == "unreachable"
+    # busy_slots=1 with all-None deltas (tick 1) is a confirmed busy endpoint.
+    assert _metrics_status(_all_none_sample(busy_slots=1)) == "ok · busy (1)"
 
 
 def test_format_rate_rule() -> None:
-    """The busy placeholder rule: None > working… > value; idle 0.0 stays honest."""
-    # None (unreachable source) beats the busy placeholder.
-    assert _format_rate(None, busy=True) == "n/a"
-    assert _format_rate(None, busy=False) == "n/a"
-    # Busy + exactly 0.0 → placeholder (counters flush at phase completion).
-    assert _format_rate(0.0, busy=True) == "working…"
-    # Idle + 0.0 → honest zero.
-    assert _format_rate(0.0, busy=False) == "0.00"
-    # Any positive rate renders as-is, busy or not (flush-tick passthrough).
-    assert _format_rate(20.97, busy=True) == "20.97"
-    assert _format_rate(95.26, busy=False) == "95.26"
+    """Rates render with two decimals; ``None`` stays ``n/a``. No placeholders."""
+    assert _format_rate(None) == "n/a"
+    # 0.0 is honest data (live per-poll /slots deltas), rendered as-is.
+    assert _format_rate(0.0) == "0.00"
+    assert _format_rate(20.97) == "20.97"
+    assert _format_rate(95.26) == "95.26"
+
+
+def test_avg() -> None:
+    """The window mean renders with two decimals; an empty window is ``n/a``."""
+    assert _avg(deque[float]()) == "n/a"
+    assert _avg(deque([5.5])) == "5.50"
+    assert _avg(deque([10.0, 20.0, 30.0])) == "20.00"
 
 
 def test_is_busy() -> None:
-    """Busy is exactly ``requests_processing > 0``; None or 0 is not busy."""
+    """Busy is exactly ``busy_slots > 0``; None or 0 is not busy."""
     assert _is_busy(_fixed_sample())
-    assert not _is_busy(_fixed_sample(requests_processing=0))
-    assert not _is_busy(_fixed_sample(requests_processing=None))
+    assert not _is_busy(_fixed_sample(busy_slots=0))
+    assert not _is_busy(_fixed_sample(busy_slots=None))
 
 
 def test_format_delta() -> None:
@@ -461,6 +690,154 @@ def test_worker_picks_up_interval_change(tmp_path: Path) -> None:
             assert app._interval == 1.0
             await _wait_until(lambda: sampler.calls > 1, timeout=10.0)
             assert app.is_running
+
+    asyncio.run(scenario())
+
+
+def test_footer_initial_theme_label(tmp_path: Path) -> None:
+    """Without a theme file the footer shows Textual's default theme name."""
+    sampler = _FixedSampler(_fixed_sample())
+
+    async def scenario() -> None:
+        app = QwenmonTui(_config(tmp_path), sampler, theme_path=tmp_path / "missing" / "tui-theme")
+        async with app.run_test() as pilot:
+            await _wait_until(lambda: "theme: textual-dark" in _footer_text(app))
+            await pilot.pause()
+            assert app.theme == "textual-dark"
+            assert app.is_running
+
+    asyncio.run(scenario())
+
+
+def test_t_opens_theme_picker(tmp_path: Path) -> None:
+    """``t`` opens the modal over all built-in themes with the current one pre-highlighted."""
+    sampler = _FixedSampler(_fixed_sample())
+
+    async def scenario() -> None:
+        app = QwenmonTui(_config(tmp_path), sampler, theme_path=tmp_path / "tui-theme")
+        async with app.run_test() as pilot:
+            await _wait_until(lambda: "theme: textual-dark" in _footer_text(app))
+            await pilot.press("t")
+            await pilot.pause()
+            # The modal lives on top of the screen stack.
+            picker = app.screen
+            assert isinstance(picker, ThemePicker)
+            assert picker.query_one("#theme-panel").border_title == "Theme"
+            options = picker.query_one("#theme-options", OptionList)
+            assert len(options.options) == len(app.available_themes)
+            themes = sorted(app.available_themes)
+            assert options.highlighted == themes.index("textual-dark")
+            assert app.is_running
+
+    asyncio.run(scenario())
+
+
+def test_selecting_theme_updates_state_footer_and_file(tmp_path: Path) -> None:
+    """Choosing a theme applies it, updates the footer, and persists the name."""
+    sampler = _FixedSampler(_fixed_sample())
+    theme_path = tmp_path / "config" / "tui-theme"
+
+    async def scenario() -> None:
+        app = QwenmonTui(_config(tmp_path), sampler, theme_path=theme_path)
+        async with app.run_test() as pilot:
+            await _wait_until(lambda: "theme: textual-dark" in _footer_text(app))
+            await pilot.press("t")
+            await pilot.pause()
+            options = app.screen.query_one("#theme-options", OptionList)
+            options.highlighted = sorted(app.available_themes).index("nord")
+            await pilot.press("enter")
+            await pilot.pause()
+            assert app.theme == "nord"
+            assert not app.screen.query("#theme-options")  # picker popped
+            await _wait_until(lambda: "theme: nord" in _footer_text(app))
+            # The choice persisted: one line with the theme name (the parent
+            # directory was created on demand).
+            await _wait_until(lambda: theme_path.exists())
+            assert theme_path.read_text() == "nord\n"
+            assert app.is_running
+
+    asyncio.run(scenario())
+
+
+def test_theme_picker_escape_cancels(tmp_path: Path) -> None:
+    """Escape dismisses the picker: theme, footer, and config file all untouched."""
+    sampler = _FixedSampler(_fixed_sample())
+    theme_path = tmp_path / "tui-theme"
+
+    async def scenario() -> None:
+        app = QwenmonTui(_config(tmp_path), sampler, theme_path=theme_path)
+        async with app.run_test() as pilot:
+            await _wait_until(lambda: "theme: textual-dark" in _footer_text(app))
+            await pilot.press("t")
+            await pilot.pause()
+            options = app.screen.query_one("#theme-options", OptionList)
+            options.highlighted = sorted(app.available_themes).index("nord")
+            await pilot.press("escape")
+            await pilot.pause()
+            assert app.theme == "textual-dark"
+            assert "theme: textual-dark" in _footer_text(app)
+            assert not theme_path.exists()
+            assert app.is_running
+
+    asyncio.run(scenario())
+
+
+def test_saved_theme_restored_on_mount(tmp_path: Path) -> None:
+    """A saved theme name is restored at mount and shown in the footer."""
+    sampler = _FixedSampler(_fixed_sample())
+    theme_path = tmp_path / "tui-theme"
+    theme_path.write_text("nord\n")
+
+    async def scenario() -> None:
+        app = QwenmonTui(_config(tmp_path), sampler, theme_path=theme_path)
+        async with app.run_test() as pilot:
+            await _wait_until(lambda: "theme: nord" in _footer_text(app))
+            await pilot.pause()
+            assert app.theme == "nord"
+            assert app.is_running
+
+    asyncio.run(scenario())
+
+
+def test_unknown_saved_theme_keeps_default(tmp_path: Path) -> None:
+    """A saved name that is not a known theme is ignored; the default theme stands."""
+    sampler = _FixedSampler(_fixed_sample())
+    theme_path = tmp_path / "tui-theme"
+    theme_path.write_text("not-a-theme\n")
+
+    async def scenario() -> None:
+        app = QwenmonTui(_config(tmp_path), sampler, theme_path=theme_path)
+        async with app.run_test() as pilot:
+            await _wait_until(lambda: "theme: textual-dark" in _footer_text(app))
+            await pilot.pause()
+            assert app.theme == "textual-dark"
+            assert app.is_running
+
+    asyncio.run(scenario())
+
+
+def test_unwritable_theme_path_never_crashes(tmp_path: Path) -> None:
+    """A theme path inside a regular file: selection applies in memory; save fails silently."""
+    sampler = _FixedSampler(_fixed_sample())
+    blocker = tmp_path / "afile"
+    blocker.write_text("not a directory")
+    theme_path = blocker / "sub" / "tui-theme"
+
+    async def scenario() -> None:
+        app = QwenmonTui(_config(tmp_path), sampler, theme_path=theme_path)
+        async with app.run_test() as pilot:
+            await _wait_until(lambda: "theme: textual-dark" in _footer_text(app))
+            await pilot.press("t")
+            await pilot.pause()
+            options = app.screen.query_one("#theme-options", OptionList)
+            options.highlighted = sorted(app.available_themes).index("nord")
+            await pilot.press("enter")
+            await pilot.pause()
+            assert app.theme == "nord"
+            await _wait_until(lambda: "theme: nord" in _footer_text(app))
+            assert app.is_running
+            await pilot.press("q")
+            await _wait_until(lambda: not app.is_running)
 
     asyncio.run(scenario())
 
@@ -676,8 +1053,8 @@ def test_model_line_renders_fetched_name(tmp_path: Path) -> None:
             await _wait_until(lambda: "Qwen4-35B.gguf" in _field_text(app, "model"))
             await pilot.pause()
             assert _field_text(app, "model") == "Model   Qwen4-35B.gguf"
-            # The fetcher receives the configured metrics URL.
-            assert seen_urls == ["http://localhost:8080/metrics"]
+            # The fetcher receives the configured server URL.
+            assert seen_urls == ["http://localhost:8080"]
 
     asyncio.run(scenario())
 
@@ -725,6 +1102,130 @@ def test_raising_model_fetcher_keeps_na_and_app_running(tmp_path: Path) -> None:
             assert _field_text(app, "model") == "n/a"
             assert "95.26" in _field_text(app, "tokens")
             assert "85.5%" in _field_text(app, "gpu-util")
+            assert app.is_running
+
+    asyncio.run(scenario())
+
+
+_PROPS: dict[str, Any] = {
+    "model_alias": "Qwen4-35B-A3B",
+    "model_ftype": "Q4_K_XL",
+    "build_info": "b13230-abc123",
+    "default_generation_settings": {"n_ctx": 2048},
+}
+
+
+def _raising_props_fetcher(url: str) -> dict[str, Any] | None:
+    """Fake props fetcher that always raises, exercising the worker failure path."""
+    raise RuntimeError("simulated props fetch failure")
+
+
+def test_model_line_parts() -> None:
+    """The model line merges name · quant · build · ctx; missing parts are skipped."""
+    assert _model_line(None, None) == "n/a"
+    assert _model_line("", {}) == "n/a"
+    assert _model_line("Qwen4-35B.gguf", None) == "Model   Qwen4-35B.gguf"
+    assert (
+        _model_line("Qwen4-35B.gguf", _PROPS)
+        == "Model   Qwen4-35B.gguf · Q4_K_XL · b13230-abc123 · ctx 2048"
+    )
+    # Props-only (no name yet or name fetch failed): the parts still render.
+    assert _model_line(None, {"model_ftype": "Q4_K_XL"}) == "Model   Q4_K_XL"
+    assert _model_line(None, {"default_generation_settings": {"n_ctx": 4096}}) == "Model   ctx 4096"
+    # Defensive extraction: wrong-typed, empty, and bool values are skipped.
+    bad_props: dict[str, Any] = {
+        "model_ftype": 42,
+        "build_info": "",
+        "default_generation_settings": {"n_ctx": True},
+    }
+    assert _model_line("", bad_props) == "n/a"
+    # Absent n_ctx or non-dict settings contribute no ctx part.
+    assert _model_line("m", {"default_generation_settings": {}}) == "Model   m"
+    assert _model_line("m", {"default_generation_settings": "nope"}) == "Model   m"
+
+
+def test_format_slot_row() -> None:
+    """Per-slot rows render every field; missing integers become ``n/a``."""
+    assert _format_slot_row(_SLOT_DECODE) == "slot 0 · decode · 429/2048 · dec 396 · cache 128"
+    sparse = dataclasses.replace(
+        _SLOT_DECODE,
+        context_tokens=None,
+        ctx_size=None,
+        decoded_tokens=None,
+        cached_tokens=None,
+    )
+    assert _format_slot_row(sparse) == "slot 0 · decode · n/a/n/a · dec n/a · cache n/a"
+
+
+def test_props_enrich_model_line(tmp_path: Path) -> None:
+    """A working props fetcher enriches the model line; it receives the server URL."""
+    sampler = _FixedSampler(_fixed_sample())
+    seen_urls: list[str] = []
+
+    def props_fetcher(url: str) -> dict[str, Any] | None:
+        seen_urls.append(url)
+        return dict(_PROPS)
+
+    async def scenario() -> None:
+        app = QwenmonTui(
+            _config(tmp_path),
+            sampler,
+            model_fetcher=lambda url: "Qwen4-35B.gguf",
+            props_fetcher=props_fetcher,
+        )
+        async with app.run_test() as pilot:
+            await _wait_until(lambda: "ctx 2048" in _field_text(app, "model"))
+            await pilot.pause()
+            assert (
+                _field_text(app, "model")
+                == "Model   Qwen4-35B.gguf · Q4_K_XL · b13230-abc123 · ctx 2048"
+            )
+            assert seen_urls == ["http://localhost:8080"]
+            assert app.is_running
+
+    asyncio.run(scenario())
+
+
+async def _assert_model_line_name_only(
+    tmp_path: Path, props_fetcher: Callable[[str], dict[str, Any] | None]
+) -> None:
+    """Run the app with a working name fetcher and one props path; assert name-only line."""
+    sampler = _FixedSampler(_fixed_sample())
+    app = QwenmonTui(
+        _config(tmp_path),
+        sampler,
+        model_fetcher=lambda url: "Qwen4-35B.gguf",
+        props_fetcher=props_fetcher,
+    )
+    async with app.run_test() as pilot:
+        await _wait_until(lambda: "Qwen4-35B.gguf" in _field_text(app, "model"))
+        await pilot.pause()
+        # No props parts land: the line stays name-only.
+        assert _field_text(app, "model") == "Model   Qwen4-35B.gguf"
+        assert app.is_running
+
+
+def test_props_fetcher_failure_keeps_name_only(tmp_path: Path) -> None:
+    """A raising or ``None`` props fetcher leaves the name-only model line; app runs."""
+    asyncio.run(_assert_model_line_name_only(tmp_path, _raising_props_fetcher))
+    asyncio.run(_assert_model_line_name_only(tmp_path, lambda url: None))
+
+
+def test_model_line_props_only_when_name_fetcher_fails(tmp_path: Path) -> None:
+    """A failing model fetcher does not block the props parts: quant · build · ctx render."""
+    sampler = _FixedSampler(_fixed_sample())
+
+    async def scenario() -> None:
+        app = QwenmonTui(
+            _config(tmp_path),
+            sampler,
+            model_fetcher=_raising_fetcher,
+            props_fetcher=lambda url: dict(_PROPS),
+        )
+        async with app.run_test() as pilot:
+            await _wait_until(lambda: "ctx 2048" in _field_text(app, "model"))
+            await pilot.pause()
+            assert _field_text(app, "model") == "Model   Q4_K_XL · b13230-abc123 · ctx 2048"
             assert app.is_running
 
     asyncio.run(scenario())

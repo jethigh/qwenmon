@@ -1,7 +1,9 @@
-"""Shared pytest fixtures: fake sysfs, procfs, and Prometheus data (never live sources)."""
+"""Shared pytest fixtures: fake sysfs, procfs, and llama-server HTTP data."""
 
+import io
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -35,6 +37,25 @@ class ProcStatSnapshots:
     first: str
     second: str
     expected_cpu_percent: float
+
+
+class FakeOpener:
+    """Injected opener returning queued bodies (str/bytes) or raising queued errors.
+
+    Shared by the llama-server client tests (``test_llm.py``); no test ever
+    touches live HTTP. Every ``(url, timeout)`` call is recorded for assertions.
+    """
+
+    def __init__(self, bodies: list[str | bytes | Exception]) -> None:
+        self._bodies = list(bodies)
+        self.calls: list[tuple[str, float]] = []
+
+    def __call__(self, url: str, *, timeout: float) -> io.BytesIO:
+        self.calls.append((url, timeout))
+        item = self._bodies.pop(0)
+        if isinstance(item, Exception):
+            raise item
+        return io.BytesIO(item if isinstance(item, bytes) else item.encode("utf-8"))
 
 
 @pytest.fixture
@@ -82,29 +103,128 @@ SwapFree:        7001234 kB
 """
 
 
+def _one_slot(
+    *,
+    slot_id: int = 0,
+    task_id: int | None = -1,
+    processing: bool = False,
+    decoded: int = 0,
+    remaining: int = 0,
+    context: int = 0,
+    prompt_processed: int = 0,
+    cached: int = 0,
+) -> dict[str, Any]:
+    """One realistic llama-server ``/slots`` object with every field the client consumes.
+
+    ``n_prompt_tokens`` is the upstream MISNOMER for the current context size
+    (it grows with decoded tokens), so ``context`` feeds that key.
+    """
+    return {
+        "id": slot_id,
+        "id_task": task_id,
+        "is_processing": processing,
+        "n_ctx": 16384,
+        "n_prompt_tokens": context,
+        "n_prompt_tokens_processed": prompt_processed,
+        "n_prompt_tokens_cache": cached,
+        "next_token": [{"id": 0, "n_decoded": decoded, "n_remain": remaining}],
+    }
+
+
 @pytest.fixture
-def fake_prometheus_text() -> str:
-    """Realistic llama-server-style Prometheus body: comments, labeled and bare samples."""
-    return """\
-# HELP process_cpu_seconds_total Total user and system CPU time spent in seconds.
-# TYPE process_cpu_seconds_total counter
-process_cpu_seconds_total 12.34
-# HELP llama:prompt_n Number of prompt tokens processed
-# TYPE llama:prompt_n counter
-llama:prompt_n{slot="0"} 512
-# HELP llama:predicted_n Number of tokens predicted
-# TYPE llama:predicted_n counter
-llama:predicted_n{slot="0"} 2048
-# HELP llama:prompt_seconds Total seconds spent on prompt processing
-# TYPE llama:prompt_seconds counter
-llama:prompt_seconds{slot="0"} 1.25
-# HELP llama:predicted_seconds Total seconds spent on token generation
-# TYPE llama:predicted_seconds counter
-llama:predicted_seconds{slot="0"} 21.5
-# HELP llama:prompt_per_second Prompt processing throughput in tokens per second
-# TYPE llama:prompt_per_second gauge
-llama:prompt_per_second 409.6
-# HELP llama:predicted_per_second Generation throughput in tokens per second
-# TYPE llama:predicted_per_second gauge
-llama:predicted_per_second{slot="0"} 95.26
-"""
+def slots_idle_payload() -> list[dict[str, Any]]:
+    """One idle slot: no task in flight, counters at rest."""
+    return [_one_slot()]
+
+
+@pytest.fixture
+def slots_prefill_payload() -> list[dict[str, Any]]:
+    """One busy slot mid-prefill: processing, nothing decoded yet."""
+    return [_one_slot(task_id=7, processing=True, context=256, prompt_processed=256)]
+
+
+@pytest.fixture
+def slots_decode_payload() -> list[dict[str, Any]]:
+    """One busy slot mid-decode: processing with decoded tokens and a remainder."""
+    return [
+        _one_slot(
+            task_id=7,
+            processing=True,
+            decoded=64,
+            remaining=448,
+            context=576,
+            prompt_processed=512,
+            cached=128,
+        )
+    ]
+
+
+@pytest.fixture
+def slots_completion_edge_pair() -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """(busy, idle) payloads of the SAME task: the busy→idle completion edge.
+
+    The idle payload keeps ``id_task`` but resets the counters, matching
+    llama-server behavior at task completion.
+    """
+    busy = _one_slot(
+        task_id=7,
+        processing=True,
+        decoded=64,
+        remaining=448,
+        context=576,
+        prompt_processed=512,
+        cached=128,
+    )
+    idle = _one_slot(task_id=7)
+    return [busy], [idle]
+
+
+@pytest.fixture
+def slots_task_reset_pair() -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """(task A busy, task B busy) payloads: task B replaced task A between polls."""
+    task_a = _one_slot(
+        task_id=7,
+        processing=True,
+        decoded=64,
+        remaining=448,
+        context=576,
+        prompt_processed=512,
+        cached=128,
+    )
+    task_b = _one_slot(task_id=8, processing=True, context=300, prompt_processed=300)
+    return [task_a], [task_b]
+
+
+@pytest.fixture
+def slots_empty_payload() -> list[dict[str, Any]]:
+    """A ``/slots`` payload with no slot objects at all."""
+    return []
+
+
+@pytest.fixture
+def props_payload() -> dict[str, Any]:
+    """Realistic llama-server ``/props`` body (the fields the model line consumes)."""
+    return {
+        "build_info": "b13230-922a3b4",
+        "model_path": "/models/Qwen4-35B-UD-Q4_K_XL.gguf",
+        "model_alias": "qwen4-35b-a3b",
+        "model_ftype": 34,
+        "total_slots": 1,
+        "default_generation_settings": {"n_ctx": 16384, "n_parallel": 1},
+    }
+
+
+@pytest.fixture
+def models_payload() -> dict[str, Any]:
+    """llama-server ``/v1/models`` body: one path-bearing model id."""
+    return {
+        "object": "list",
+        "data": [
+            {
+                "id": "/models/Qwen4-35B-UD-Q4_K_XL.gguf",
+                "object": "model",
+                "created": 1765756800,
+                "owned_by": "llama.cpp",
+            }
+        ],
+    }

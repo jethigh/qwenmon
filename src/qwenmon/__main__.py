@@ -10,8 +10,8 @@ from types import FrameType
 from typing import Any, Protocol
 
 from qwenmon.config import Config, parse_args
+from qwenmon.llm import RequestSummary, SlotsClient
 from qwenmon.log_writer import LogWriter
-from qwenmon.metrics import MetricsClient
 from qwenmon.sampler import Sample, Sampler
 
 _STOP_SIGNALS = (signal.SIGINT, signal.SIGTERM)
@@ -21,9 +21,11 @@ _stop_requested = False
 
 
 class _SamplerLike(Protocol):
-    """The collect shape the loop needs; ``Sampler`` satisfies it, tests inject fakes."""
+    """The collect/drain shape the loop needs; ``Sampler`` satisfies it, tests inject fakes."""
 
     def collect(self, now_utc: datetime) -> Sample | None: ...
+
+    def drain_requests(self) -> tuple[RequestSummary, ...]: ...
 
 
 def _utc_now() -> datetime:
@@ -66,6 +68,7 @@ def _run_loop(
     config: Config,
     sampler: _SamplerLike,
     writer: LogWriter,
+    request_writer: LogWriter | None = None,
     *,
     sleep: Callable[[float], object] = time.sleep,
     clock: Callable[[], datetime] = _utc_now,
@@ -79,12 +82,22 @@ def _run_loop(
     the loop then runs deterministically without live timing, hardware, or
     signals. Per-tick exceptions (from collect or write) are reported on stderr
     and the loop continues; only a stop request ends it.
+
+    Request summaries: after every collect the sampler is drained and each
+    completed-request summary is written to ``request_writer`` — ungated, so
+    summaries survive even when the sample itself was gated out. When
+    ``request_writer`` is None the drain still happens (keeping the sampler
+    buffer bounded) and the results are dropped.
     """
     while not should_stop():
         try:
             sample = sampler.collect(clock())
             if sample is not None:
                 writer.write(sample.to_dict())
+            summaries = sampler.drain_requests()
+            if request_writer is not None:
+                for summary in summaries:
+                    request_writer.write(summary.to_dict())
         except Exception as exc:
             print(f"qwenmon: tick failed: {type(exc).__name__}: {exc}", file=sys.stderr)
         sleep(config.interval)
@@ -95,13 +108,18 @@ def main(argv: list[str] | None = None) -> int:
     global _stop_requested
     _stop_requested = False  # never inherit a stop request from a previous in-process run
     config = parse_args(argv)
-    sampler = Sampler(config, MetricsClient())
+    sampler = Sampler(config, SlotsClient())
     previous_handlers = _install_stop_handlers()
     try:
         # contextlib.suppress is belt-and-braces: a SIGINT that arrives without
         # handler coverage still exits cleanly with 0 instead of a traceback.
-        with LogWriter(config.output) as writer, contextlib.suppress(KeyboardInterrupt):
-            _run_loop(config, sampler, writer)
+        # LogWriter opens eagerly, so both output files fail fast on a bad path.
+        with (
+            LogWriter(config.output) as writer,
+            LogWriter(config.requests_output) as request_writer,
+            contextlib.suppress(KeyboardInterrupt),
+        ):
+            _run_loop(config, sampler, writer, request_writer)
     finally:
         _restore_handlers(previous_handlers)
     return 0
