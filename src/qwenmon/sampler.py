@@ -13,7 +13,7 @@ from qwenmon.llm import RequestSummary, SlotsClient, SlotState
 
 @dataclass(frozen=True)
 class Sample:
-    """One activity-gated sample; serializes to a single JSONL record (19 keys).
+    """One activity-gated sample; serializes to a single JSONL record (20 keys).
 
     Every non-timestamp field is ``None`` when its source was unavailable,
     unreadable, or produced a non-finite value; ``None`` serializes to JSON null.
@@ -24,6 +24,7 @@ class Sample:
     vram_used_bytes: int | None
     vram_total_bytes: int | None
     gpu_temp_celsius: float | None
+    gpu_power_watts: float | None
     fan_rpm: int | None
     fan_percent: float | None
     cpu_percent: float | None
@@ -57,6 +58,7 @@ class Sample:
             "vram_used_bytes": self.vram_used_bytes,
             "vram_total_bytes": self.vram_total_bytes,
             "gpu_temp_celsius": self.gpu_temp_celsius,
+            "gpu_power_watts": self.gpu_power_watts,
             "fan_rpm": self.fan_rpm,
             "fan_percent": self.fan_percent,
             "cpu_percent": self.cpu_percent,
@@ -197,6 +199,7 @@ class Sampler:
             vram_used_bytes=gpu.vram_used_bytes,
             vram_total_bytes=gpu.vram_total_bytes,
             gpu_temp_celsius=gpu_temp,
+            gpu_power_watts=_sanitize(gpu.power_watts),
             fan_rpm=gpu.fan_rpm,
             fan_percent=fan_percent,
             cpu_percent=_sanitize(cpu_value),

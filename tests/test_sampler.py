@@ -22,6 +22,7 @@ EXPECTED_KEYS = {
     "vram_used_bytes",
     "vram_total_bytes",
     "gpu_temp_celsius",
+    "gpu_power_watts",
     "fan_rpm",
     "fan_percent",
     "cpu_percent",
@@ -154,6 +155,7 @@ def _sample(**overrides: Any) -> Sample:
         "vram_used_bytes": 4563402752,
         "vram_total_bytes": 12884901888,
         "gpu_temp_celsius": 58.5,
+        "gpu_power_watts": 75.0,
         "fan_rpm": 1850,
         "fan_percent": 37.0,
         "cpu_percent": 12.5,
@@ -193,7 +195,7 @@ def _set_gpu_util(gpu_tree: Path, util: str) -> None:
 def test_to_dict_keys_match_schema_exactly() -> None:
     record = _sample().to_dict()
     assert set(record) == EXPECTED_KEYS
-    assert len(record) == 19
+    assert len(record) == 20
 
 
 def test_to_dict_timestamp_is_utc_iso_string() -> None:
@@ -230,6 +232,16 @@ def test_to_dict_llm_display_fields_present() -> None:
     assert record["cached_tokens_delta"] == 64
 
 
+def test_to_dict_gpu_power_watts_present_and_null_capable() -> None:
+    # Additive telemetry key: present with the fixture value, null when the
+    # source failed, and still valid JSON either way.
+    record = _sample().to_dict()
+    assert record["gpu_power_watts"] == 75.0
+    null_record = _sample(gpu_power_watts=None).to_dict()
+    assert null_record["gpu_power_watts"] is None
+    assert json.loads(json.dumps(null_record)) == null_record
+
+
 # --- Happy path and CPU delta state ---
 
 
@@ -259,6 +271,7 @@ def test_collect_happy_path_populates_every_field(
         vram_used_bytes=4563402752,
         vram_total_bytes=12884901888,
         gpu_temp_celsius=58.5,
+        gpu_power_watts=75.5,  # fake_gpu_tree power1_average: 75500000 µW
         fan_rpm=1850,
         fan_percent=37.0,
         cpu_percent=fake_proc_stat.expected_cpu_percent,
@@ -769,6 +782,7 @@ def test_collect_sample_source_failure_returns_none_fields_without_raising(
     assert sample.vram_used_bytes is None
     assert sample.vram_total_bytes is None
     assert sample.gpu_temp_celsius is None
+    assert sample.gpu_power_watts is None
     assert sample.fan_rpm is None
     assert sample.fan_percent is None
     assert sample.cpu_percent is None

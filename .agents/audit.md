@@ -456,3 +456,92 @@ All verification complete.
 - `uv run pytest` → **210 passed**
 
 STATUS: APPROVED
+
+---
+
+## Power-Pipeline Plan, Step 1: GPU power readout (hardware → sampler → TUI) — verdict from simplicio
+
+All checks complete. Adjudication of declared deviations and final verification:
+
+**Verification commands (observed outcomes):**
+- `uv run ruff format --check . && uv run ruff check .` → "27 files already formatted / All checks passed!"
+- `uv run pyright` → 0 errors, 0 warnings
+- `uv run pytest tests/test_hardware.py tests/test_sampler.py tests/test_tui.py tests/test_main.py` → 127 passed
+- `uv run pytest` → 212 passed
+
+**Scope:** `git diff HEAD` (72960e0) touches exactly the eight declared source/test files (plus Salviati's `.agents/plan.md`/`my_plan.md`, excluded per instructions). `pyproject.toml`/`uv.lock` untouched — daemon stays stdlib-only; `log_writer.py` untouched — TUI never writes the log.
+
+**Deviation adjudication — all accepted:**
+1. **One space after `Pwr`** (`tui.py:850`): matches plan Goal string (line 19) and Step 1.4's pinned test string `Temp   58.5 °C  Pwr 75.0 W` (plan line 70); the two-space snippet at plan line 66 is internally contradicted by the plan's own test-string contract. Exact-string test at `tests/test_tui.py:241` pins it; fan-row precedent (`… RPM`) is consistent. ✓
+2. **"19 keys" count:** repo-wide grep confirms the only `src/` mention was the `sampler.py:16` docstring (now "20 keys"); remaining mentions live only in `docs/architecture.md:12,37` and `docs/adr/0004` — immutable ADR and the gated Step 5 docs-sync. ✓
+3. **Keyword `GpuStats(...)`** (`tests/test_hardware.py:72-80`): required by the inserted middle field; keyword form is reorder-robust and semantically identical. ✓
+4. **Additive tests:** rounding test `12345678 µW → 12.3 W` arithmetic verified (`round(12.345678, 1) == 12.3`); missing-node, missing-hwmon-dir, and malformed-content assertions all present and passing. ✓
+
+**Contract/invariant verification:**
+- `hardware.py:75,80`: `power1_average` via `_read_int_node`, `round(µW/1_000_000, 1)`, None-guarded, never raises (read failures caught in `_read_int_node:49-54`); docstring updated (`:62-63`).
+- `sampler.py:27,61,202`: field after `gpu_temp_celsius`, `to_dict` key after `gpu_temp_celsius`, `_sanitize` applied; `EXPECTED_KEYS` + `len == 20` asserted (`test_sampler.py:197-198`).
+- **Activity gate untouched:** `_is_active:90-98` and the gate tuple `collect:228-233` still receive only GPU util + the four LLM delta/rate fields; power is propagated as display/telemetry only (ADR 0002/0004 invariants hold).
+- **No scope creep into Step 3:** tui.py diff is the single `gpu-temp` row; sparkline label and cache/delta lines untouched.
+- **No weakened assertions:** the only replaced assertion (`test_tui.py:240-241`) upgrades containment `in` to exact-string equality (stronger); all other test changes are additive; zero `# noqa`/`# type: ignore`/skip/xfail (grep-confirmed; "skip" matches are behavior names/comments only).
+- Fixture chain coherent: conftest `75500000 µW → 75.5 W` (exact in binary float), `test_sampler.py:274` happy-path asserts 75.5, TUI fixtures use 75.0 with pinned strings `Temp   58.5 °C  Pwr 75.0 W` and `Temp   n/a °C  Pwr n/a W` (both asserted). No live hardware/network/`~/.config` access.
+
+STATUS: APPROVED
+
+---
+
+## Power-Pipeline Plan, Step 3: Sparkline label fix + remove cache/delta lines — verdict from simplicio
+
+All checks complete. The Step-1 test files (`test_sampler.py`, `test_main.py`, `test_hardware.py`, `conftest.py`) have zero Step-3 identifier hits — no leakage. All five relevant tests exist at their expected locations. Compiling the verdict.
+
+---
+
+# Audit Report — Step 3: Sparkline label fix + remove cache/delta lines
+
+## Verification table (run independently from repo root, actual outcomes)
+
+| Command | Outcome |
+|---|---|
+| `uv run ruff format --check . && uv run ruff check .` | PASS — `27 files already formatted` / `All checks passed!` (exit 0) |
+| `uv run pyright` | PASS — `0 errors, 0 warnings, 0 informations` (exit 0) |
+| `uv run pytest tests/test_tui.py` | PASS — **57 passed** (exit 0) |
+| `uv run pytest` (full) | PASS — **214 passed** (exit 0) |
+
+Test-count reconciles exactly: the Step-1 (power-pipeline) approval left the full suite at 212; Step 3 adds exactly two new test functions (`test_cache_and_delta_lines_removed`, `test_sparkline_labels_render_window_suffix`) and renames one (count-neutral) → 212 + 2 = **214**. No hidden test loss.
+
+## Scope verification
+- `git diff HEAD` (72960e0) touches exactly the declared set. `hardware.py` and `sampler.py` diffs are **purely the Step-1 power pipeline** (`power_watts` field + `power1_average` read; `gpu_power_watts` field/`to_dict`/`_sanitize`; docstring 19→20) — **no Step-3 content** (sparkline/cache/delta grep: zero hits in those two files and in `test_sampler.py`/`test_main.py`/`test_hardware.py`/`conftest.py`). Step-3 work is confined to `tui.py` + `tests/test_tui.py`.
+- `pyproject.toml` / `uv.lock`: empty diff (daemon stays stdlib-only). `log_writer.py`, `config.py`, `__main__.py`, `llm.py` untouched.
+
+## Contract compliance (evidence)
+
+**1. Sparkline label** — `tui.py:576` is `Static(f" {_HISTORY_WINDOW}s")` (was `Static(f"{_HISTORY_WINDOW} s")`): exactly one leading space, no inner space → renders `" 60s"`. Diff confirms this is the **only** line changed in `_sparkline_row`; `.sparkline-row` CSS (`tui.py:503-508`) untouched. All four sparklines route through `_sparkline_row` (`tui.py:551,557,564,566`). Test `test_sparkline_labels_render_window_suffix` (`test_tui.py:1026`) asserts every row's `Static.render()` plain text `== " 60s"` and `len(rows) == 4` — passing.
+
+**2. llama-panel line removal** — `compose` no longer yields `Static(_NA, id="cache")` nor the `with Horizontal(id="delta-row")` block (diff-confirmed); `_refresh_display` drops the `cache`/`prompt-delta`/`predicted-delta` dict entries (diff-confirmed); the `#predicted-delta { margin-left: 3; }` CSS rule is deleted (diff-confirmed). Untouched as required: `Sample` delta fields + `to_dict` + gate (sampler diff is Step-1-only); per-slot `· cache N` suffix preserved (`tui.py:258` uses `_format_int`; `test_slot_rows:530-538` still pins `cache 128`/`cache 0` and empty→`""`, passing). Interval-picker option string remains `"60 s"` via `f"{preset:g} s"` (`tui.py:316`); `test_tui.py:683` pins `"60 s"` — distinct from the sparkline label and unchanged.
+
+**3. Tests** — Label asserted exactly `" 60s"` (above). Dead cache/delta assertions removed: `Cache  +128` ×2 (in `test_dashboard_renders_all_fields` and the renamed `test_context_bar`), the `"512" in prompt-delta` / `"2048" in predicted-delta` containment asserts, and the `cache`/`prompt-delta`/`predicted-delta` ids in the all-None loop. The loop-id removal was **necessary, not weakening**: `_field_text` uses `app.query_one(f"#{id}", Static)` (`test_tui.py:178`), which raises `NoMatches` on a deleted widget. Underlying coverage is retained — delta fields via sampler/JSONL tests, `_format_delta` via `test_format_delta:592`, per-slot suffix via `test_slot_rows`. Zero `skip`/`xfail`/`# noqa`/`# type: ignore` in either file (grep: no matches).
+
+## Declared deviations — verdicts
+
+1. **Rename `test_context_bar_and_cache_readout` → `test_context_bar` (`test_tui.py:481`)** — ACCEPTED. The cache assertion removal makes the old name inaccurate; the rename is precise and the ctx-bar assertion is preserved verbatim.
+2. **Negative-pin `test_cache_and_delta_lines_removed` (`test_tui.py:628`)** — ACCEPTED. Asserts `#cache`/`#delta-row`/`#prompt-delta`/`#predicted-delta` queries are empty — a pure strengthening that locks the deletion in. Contract left it optional; adding it is not scope creep.
+3. **Sparkline assertion covers all four rows + `len(rows) == 4`** — ACCEPTED. Strictly stronger than the suggested single-row idiom; pins both the label and the row count.
+4. **Leftover dead `#delta-row` CSS selector (`tui.py:465`) + orphaned `_format_delta` (`tui.py:213`)** — ACCEPTED (leaving them is contract-compliant).
+   - The contract scoped the CSS change to **only** the `#predicted-delta` rule and mandated "No other CSS/layout changes." Deleting `#delta-row` from the `height: auto` group would be a *prohibited* additional CSS change, so leaving it is the correct reading.
+   - The dead selector is inert: `app.query("#delta-row")` matches the widget tree (empty — the `Horizontal` was removed), not the stylesheet; the negative-pin test confirms this and Textual does not error on an unmatched selector.
+   - `_format_delta` has no in-module callers (the per-slot cache suffix uses `_format_int`, `tui.py:258`) but is directly unit-tested — `test_format_delta` imports it at `test_tui.py:30`. Removing it would break that import and force deleting a test, reducing coverage the contract never authorized removing.
+   - ruff/pyright correctly stay silent (unused module-level function / unmatched selector are outside their rule sets — confirmed 0 errors). These are genuine but pre-existing, contract-excluded residues; flagged below as optional future cleanup, **not** a Step-3 defect.
+
+## Invariants
+- **ADR 0003**: `textual` imported only in `tui.py` (`tui.py:34-39`); zero hits elsewhere in `src/`. ✓
+- **Stdlib-only daemon**: no dependency change (`pyproject.toml`/`uv.lock` clean). ✓
+- **Gate / record untouched by this step**: sampler diff is Step-1-only; `cached_tokens_delta`/`prompt_tokens_delta`/`predicted_tokens_delta` remain in `Sample`/`to_dict`/JSONL; activity gate unchanged (ADR 0002/0004). TUI remains display-only (no `LogWriter` in `tui.py`). ✓
+- **Hermetic tests**: Step-3 tests use `_FixedSampler` + `_config(tmp_path)` (all paths under `tmp_path`); no live network/hardware. The on-mount theme-path read is a pre-existing, read-only, error-swallowed pattern shared by every TUI test (documented in the theme-picker audit) — not a Step-3 regression. ✓
+- **No regression** of theme picker, avg rows, fan-bar row, or the Step-1 power row — all suites green. ✓
+
+## Non-blocking observations (no action required this step)
+- `tui.py:465` `#delta-row` in the `height: auto` group and `tui.py:213` `_format_delta` (+ its `test_format_delta`) are now display-orphaned. Both are contract-excluded from this step; a future cleanup could drop the selector and, if desired, retire the helper+test together.
+- Pre-existing: TUI tests do not inject `theme_path`, so mount reads the real default theme path (read-only, swallowed). Out of this step's scope.
+
+No critical, medium, or low flaws found. All three contract items verified against source and tests; all four declared deviations accepted; the full verification set was executed independently with the outcomes recorded above.
+
+STATUS: APPROVED

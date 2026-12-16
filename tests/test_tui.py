@@ -76,6 +76,7 @@ def _fixed_sample(**overrides: object) -> Sample:
         "vram_used_bytes": 4563402752,  # ~4.2 GiB
         "vram_total_bytes": 12884901888,  # 12.0 GiB
         "gpu_temp_celsius": 58.5,
+        "gpu_power_watts": 75.0,
         "fan_rpm": 1850,
         "fan_percent": 46.3,
         "cpu_percent": 12.5,
@@ -102,6 +103,7 @@ def _all_none_sample(**overrides: object) -> Sample:
         "vram_used_bytes": None,
         "vram_total_bytes": None,
         "gpu_temp_celsius": None,
+        "gpu_power_watts": None,
         "fan_rpm": None,
         "fan_percent": None,
         "cpu_percent": None,
@@ -235,7 +237,8 @@ def test_dashboard_renders_all_fields(tmp_path: Path) -> None:
             text = _field_text(app, "gpu-util")
             assert "█" not in text, text
             assert "░" not in text, text
-            assert "58.5 °C" in _field_text(app, "gpu-temp")
+            # The Temp row pairs temperature and power with fan-row spacing.
+            assert _field_text(app, "gpu-temp") == "Temp   58.5 °C  Pwr 75.0 W"
             assert "1850 RPM" in _field_text(app, "fan")
             assert "46.3%" in _field_text(app, "fan")
             # The fan row is bar-first like VRAM/RAM: 46.3% → round(4.63) =
@@ -244,12 +247,9 @@ def test_dashboard_renders_all_fields(tmp_path: Path) -> None:
             # llama-server panel
             assert "95.26" in _field_text(app, "tokens")
             assert "409.60" in _field_text(app, "prompt-tokens")
-            assert "512" in _field_text(app, "prompt-delta")
-            assert "2048" in _field_text(app, "predicted-delta")
             assert _field_text(app, "phase") == "Phase  decode"
             # Busiest slot is the idle one (512 > 429): 512/2048 = 25%.
             assert _field_text(app, "ctx") == "Ctx    ██░░░░░░░░  512/2048"
-            assert _field_text(app, "cache") == "Cache  +128"
             assert "slot 0 · decode · 429/2048 · dec 396 · cache 128" in _field_text(app, "slots")
             # system strip
             assert "12.5%" in _field_text(app, "cpu")
@@ -289,15 +289,14 @@ def test_all_none_sample_renders_na(tmp_path: Path) -> None:
                 "tokens",
                 "prompt-tokens",
                 "ctx",
-                "cache",
-                "prompt-delta",
-                "predicted-delta",
             ):
                 text = _field_text(app, field_id)
                 assert "n/a" in text, f"{field_id} should render n/a, got {text!r}"
             # The fan row bars a missing percent too: all three parts n/a
             # (the literal " RPM" suffix always stays).
             assert _field_text(app, "fan") == "Fan    n/a  n/a  n/a RPM"
+            # The Temp row keeps both unit suffixes around the n/a values.
+            assert _field_text(app, "gpu-temp") == "Temp   n/a °C  Pwr n/a W"
             # The rate rows render n/a for the live rate AND the empty window.
             assert _field_text(app, "tokens") == "tokens/s   n/a  (avg n/a)"
             assert _field_text(app, "prompt-tokens") == "prompt/s   n/a  (avg n/a)"
@@ -479,8 +478,8 @@ def test_phase_line(tmp_path: Path) -> None:
     asyncio.run(scenario())
 
 
-def test_context_bar_and_cache_readout(tmp_path: Path) -> None:
-    """The ctx row bars the busiest slot's context; the cache row shows the signed delta."""
+def test_context_bar(tmp_path: Path) -> None:
+    """The ctx row bars the busiest slot's context."""
     sampler = _FixedSampler(_fixed_sample())
 
     async def scenario() -> None:
@@ -491,7 +490,6 @@ def test_context_bar_and_cache_readout(tmp_path: Path) -> None:
             # The busiest slot is the idle one (512 > 429 context tokens):
             # 512/2048 = 25% → 2/10 filled cells.
             assert _field_text(app, "ctx") == "Ctx    ██░░░░░░░░  512/2048"
-            assert _field_text(app, "cache") == "Cache  +128"
 
     asyncio.run(scenario())
 
@@ -623,6 +621,23 @@ def test_config_line_removed(tmp_path: Path) -> None:
             await _await_first_sample(app)
             await pilot.pause()
             assert not app.query("#config-line")
+
+    asyncio.run(scenario())
+
+
+def test_cache_and_delta_lines_removed(tmp_path: Path) -> None:
+    """The removed llama-panel display lines stay removed: no cache/delta widgets exist."""
+    sampler = _FixedSampler(_fixed_sample())
+
+    async def scenario() -> None:
+        app = QwenmonTui(_config(tmp_path), sampler)
+        async with app.run_test() as pilot:
+            await _await_first_sample(app)
+            await pilot.pause()
+            assert not app.query("#cache")
+            assert not app.query("#delta-row")
+            assert not app.query("#prompt-delta")
+            assert not app.query("#predicted-delta")
 
     asyncio.run(scenario())
 
@@ -1004,6 +1019,24 @@ def test_sparklines_skip_none_values(tmp_path: Path) -> None:
             tokens_data = tokens.data
             assert tokens_data is not None
             assert list(tokens_data)[-2:] == [1.0, 2.0]
+
+    asyncio.run(scenario())
+
+
+def test_sparkline_labels_render_window_suffix(tmp_path: Path) -> None:
+    """Every sparkline row's label renders `` 60s``: one leading space, no inner space."""
+    sampler = _FixedSampler(_fixed_sample())
+
+    async def scenario() -> None:
+        app = QwenmonTui(_config(tmp_path), sampler)
+        async with app.run_test():
+            rows = app.query(".sparkline-row")
+            assert len(rows) == 4  # gpu-util, cpu, tokens, prompt-tokens
+            for row in rows:
+                rendered = row.query_one(Static).render()
+                plain = getattr(rendered, "plain", rendered)
+                assert isinstance(plain, str)
+                assert plain == " 60s", f"sparkline label rendered {plain!r}"
 
     asyncio.run(scenario())
 

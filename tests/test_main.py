@@ -45,6 +45,7 @@ def _make_sample(timestamp: datetime) -> Sample:
         vram_used_bytes=4563402752,
         vram_total_bytes=12884901888,
         gpu_temp_celsius=58.5,
+        gpu_power_watts=75.0,
         fan_rpm=1850,
         fan_percent=37.0,
         cpu_percent=12.5,

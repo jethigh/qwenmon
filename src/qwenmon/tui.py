@@ -506,9 +506,6 @@ class QwenmonTui(App):
     .sparkline-row Sparkline {
         width: 1fr;
     }
-    #predicted-delta {
-        margin-left: 3;
-    }
     """
 
     def __init__(
@@ -568,10 +565,6 @@ class QwenmonTui(App):
                 yield Static(_NA, id="prompt-tokens")
                 yield self._sparkline_row("spark-prompt-tokens")
                 yield Static(_NA, id="ctx")
-                yield Static(_NA, id="cache")
-                with Horizontal(id="delta-row"):
-                    yield Static(_NA, id="prompt-delta")
-                    yield Static(_NA, id="predicted-delta")
                 yield Static("", id="slots")
         yield Footer(show_command_palette=False)
 
@@ -580,7 +573,7 @@ class QwenmonTui(App):
         """A sparkline line: the rolling-history widget plus its window-length label."""
         return Horizontal(
             Sparkline(id=sparkline_id),
-            Static(f"{_HISTORY_WINDOW} s"),
+            Static(f" {_HISTORY_WINDOW}s"),
             classes="sparkline-row",
         )
 
@@ -846,7 +839,8 @@ class QwenmonTui(App):
         lines = {
             "gpu-util": f"Load   {format_percent(sample.gpu_util_percent)}",
             "vram": f"VRAM   {_bar(vram_percent)}  {vram_used}/{vram_total}",
-            "gpu-temp": f"Temp   {format_float(sample.gpu_temp_celsius, 1)} °C",
+            "gpu-temp": f"Temp   {format_float(sample.gpu_temp_celsius, 1)} °C  "
+            f"Pwr {format_float(sample.gpu_power_watts, 1)} W",
             "fan": f"Fan    {_bar(sample.fan_percent)}  {format_percent(sample.fan_percent)}  "
             f"{_format_int(sample.fan_rpm)} RPM",
             "phase": f"Phase  {sample.llm_phase or _NA}",
@@ -855,9 +849,6 @@ class QwenmonTui(App):
             "prompt-tokens": f"prompt/s   {_format_rate(sample.prompt_tokens_per_second)}"
             f"  (avg {_avg(self._prompt_tokens_history)})",
             "ctx": ctx_line,
-            "cache": f"Cache  {_format_delta(sample.cached_tokens_delta)}",
-            "prompt-delta": f"Δ prompt {_format_delta(sample.prompt_tokens_delta)}",
-            "predicted-delta": f"Δ gen {_format_delta(sample.predicted_tokens_delta)}",
             "cpu": f"CPU {format_percent(sample.cpu_percent)}",
             "ram": f"RAM    {_bar(ram_percent)}  {ram_used}/"
             f"{format_bytes(sample.mem_available_bytes)}",

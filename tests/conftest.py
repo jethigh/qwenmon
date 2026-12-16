@@ -67,6 +67,7 @@ def fake_gpu_tree(tmp_path: Path) -> Path:
     hwmon = tmp_path / "hwmon" / "hwmon0"
     hwmon.mkdir(parents=True)
     (hwmon / "temp1_input").write_text("58500\n")
+    (hwmon / "power1_average").write_text("75500000\n")  # µW → 75.5 W
     (hwmon / "fan1_input").write_text("1850\n")
     return tmp_path
 

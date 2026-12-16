@@ -17,6 +17,7 @@ class GpuStats:
     vram_used_bytes: int | None
     vram_total_bytes: int | None
     temp_celsius: float | None
+    power_watts: float | None
     fan_rpm: int | None
     fan_percent: float | None
 
@@ -58,7 +59,8 @@ def read_gpu(gpu_path: Path) -> GpuStats:
 
     Never raises: every missing, unreadable, or malformed node degrades to a None
     field. The hwmon subdirectory is discovered via ``hwmon/hwmon*``; temperature
-    comes from ``temp1_input`` (milli-°C → °C) and fan speed from ``fan1_input``
+    comes from ``temp1_input`` (milli-°C → °C), power from ``power1_average``
+    (micro-watts → W, rounded to one decimal), and fan speed from ``fan1_input``
     (RPM). ``fan_percent`` is derived as ``rpm / max_rpm * 100`` clamped to
     [0, 100], using ``fan1_max`` when present and valid, otherwise the
     ``FAN_MAX_RPM`` calibration constant; it is None when no RPM is available.
@@ -70,10 +72,12 @@ def read_gpu(gpu_path: Path) -> GpuStats:
     hwmon_candidates = sorted(p for p in gpu_path.glob("hwmon/hwmon*") if p.is_dir())
     hwmon = hwmon_candidates[0] if hwmon_candidates else None
     temp_milli_c = _read_int_node(hwmon / "temp1_input") if hwmon else None
+    power_uw = _read_int_node(hwmon / "power1_average") if hwmon else None
     fan_rpm = _read_int_node(hwmon / "fan1_input") if hwmon else None
     fan_max = _read_int_node(hwmon / "fan1_max") if hwmon else None
 
     temp_celsius = temp_milli_c / 1000.0 if temp_milli_c is not None else None
+    power_watts = round(power_uw / 1_000_000, 1) if power_uw is not None else None
 
     fan_percent: float | None = None
     if fan_rpm is not None:
@@ -86,6 +90,7 @@ def read_gpu(gpu_path: Path) -> GpuStats:
         vram_used_bytes=vram_used,
         vram_total_bytes=vram_total,
         temp_celsius=temp_celsius,
+        power_watts=power_watts,
         fan_rpm=fan_rpm,
         fan_percent=fan_percent,
     )

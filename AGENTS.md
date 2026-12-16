@@ -10,7 +10,7 @@ Run these exact commands from the repository root to verify work:
 - Test (single file): `uv run pytest tests/path/to/test_file.py`
 
 ## Project & Stack
-- **Purpose:** `qwenmon` is a stdlib-only polling daemon that samples GPU/system stats (utilization, VRAM, temps, fan RPM/percent, CPU, RAM) every second from sysfs/`/proc` and LLM throughput (tokens/sec, phase, per-slot state) by polling the llama-server `/slots` endpoint, appending activity-gated samples to a JSONL log and completed request summaries to a second JSONL file (ADR 0004).
+- **Purpose:** `qwenmon` is a stdlib-only polling daemon that samples GPU/system stats (utilization, VRAM, temps, board power, fan RPM/percent, CPU, RAM) every second from sysfs/`/proc` and LLM throughput (tokens/sec, phase, per-slot state) by polling the llama-server `/slots` endpoint, appending activity-gated samples to a JSONL log and completed request summaries to a second JSONL file (ADR 0004).
 - **Stack (with versions):** Python 3.12, uv, pytest, ruff, pyright. Daemon runtime is stdlib-only (`urllib` for HTTP, no requests); the optional `qwenmon[tui]` extra depends on Textual and only `tui.py` may import it (ADR 0003).
 - **Structure:**
   - `src/qwenmon/` — monitoring daemon: `config.py` (CLI/env), `hardware.py` (sysfs + `/proc` readers), `llm.py` (`/slots` polling: per-slot state, live deltas, request summaries), `sampler.py` (orchestration + activity gate), `log_writer.py` (JSONL append), `__main__.py` (loop + signal handling), `tui.py` (live read-only dashboard, `python -m qwenmon.tui`; `i` interval picker, `t` theme picker persisted to `~/.config/qwenmon/tui-theme`; never writes the JSONL log)

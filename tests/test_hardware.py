@@ -25,22 +25,33 @@ def test_read_gpu_happy_path(fake_gpu_tree: Path) -> None:
         vram_used_bytes=4_563_402_752,
         vram_total_bytes=12_884_901_888,
         temp_celsius=58.5,
+        power_watts=75.5,
         fan_rpm=1850,
         fan_percent=round(1850 / FAN_MAX_RPM * 100, 1),
     )
     assert isinstance(stats.util_percent, float)
     assert isinstance(stats.temp_celsius, float)
+    assert isinstance(stats.power_watts, float)
+
+
+def test_read_gpu_power_converts_micro_watts_rounded_to_one_decimal(fake_gpu_tree: Path) -> None:
+    # power1_average is micro-watts: 12_345_678 µW → 12.3 W (round(x, 1)).
+    (fake_gpu_tree / "hwmon" / "hwmon0" / "power1_average").write_text("12345678\n")
+    stats = read_gpu(fake_gpu_tree)
+    assert stats.power_watts == 12.3
 
 
 def test_read_gpu_missing_nodes_yield_none_fields(fake_gpu_tree: Path) -> None:
     (fake_gpu_tree / "gpu_busy_percent").unlink()
     (fake_gpu_tree / "mem_info_vram_used").unlink()
     (fake_gpu_tree / "hwmon" / "hwmon0" / "fan1_input").unlink()
+    (fake_gpu_tree / "hwmon" / "hwmon0" / "power1_average").unlink()
     stats = read_gpu(fake_gpu_tree)
     assert stats.util_percent is None
     assert stats.vram_used_bytes is None
     assert stats.fan_rpm is None
     assert stats.fan_percent is None  # no RPM available → no derived percent
+    assert stats.power_watts is None
     # Untouched nodes still read fine.
     assert stats.vram_total_bytes == 12_884_901_888
     assert stats.temp_celsius == 58.5
@@ -50,6 +61,7 @@ def test_read_gpu_missing_hwmon_dir(fake_gpu_tree: Path) -> None:
     shutil.rmtree(fake_gpu_tree / "hwmon")
     stats = read_gpu(fake_gpu_tree)
     assert stats.temp_celsius is None
+    assert stats.power_watts is None
     assert stats.fan_rpm is None
     assert stats.fan_percent is None
     assert stats.util_percent == 85.0
@@ -57,7 +69,15 @@ def test_read_gpu_missing_hwmon_dir(fake_gpu_tree: Path) -> None:
 
 def test_read_gpu_missing_device_dir_never_raises(tmp_path: Path) -> None:
     stats = read_gpu(tmp_path / "no-such-card")
-    assert stats == GpuStats(None, None, None, None, None, None)
+    assert stats == GpuStats(
+        util_percent=None,
+        vram_used_bytes=None,
+        vram_total_bytes=None,
+        temp_celsius=None,
+        power_watts=None,
+        fan_rpm=None,
+        fan_percent=None,
+    )
 
 
 @pytest.mark.parametrize(
@@ -77,9 +97,11 @@ def test_read_gpu_malformed_node_yields_none(fake_gpu_tree: Path, node: str, fie
 def test_read_gpu_malformed_hwmon_nodes(fake_gpu_tree: Path) -> None:
     hwmon = fake_gpu_tree / "hwmon" / "hwmon0"
     (hwmon / "temp1_input").write_text("warm\n")
+    (hwmon / "power1_average").write_text("")
     (hwmon / "fan1_input").write_text("")
     stats = read_gpu(fake_gpu_tree)
     assert stats.temp_celsius is None
+    assert stats.power_watts is None
     assert stats.fan_rpm is None
     assert stats.fan_percent is None
     assert stats.util_percent == 85.0
