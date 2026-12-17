@@ -15,6 +15,10 @@ from qwenmon.sampler import Sample, Sampler
 NOW = datetime(2026, 12, 13, 12, 0, 0, tzinfo=UTC)
 NOW_ISO = "2026-12-13T12:00:00+00:00"
 URL = "http://localhost:8080"
+# Tests must never read the live /sys tree (AGENTS.md): this nonexistent hwmon
+# root makes read_cpu_temp degrade deterministically to None. The happy-path
+# test injects the fake_cpu_hwmon_tree fixture instead.
+_MISSING_HWMON = Path("/nonexistent-qwenmon-test-hwmon")
 
 EXPECTED_KEYS = {
     "timestamp",
@@ -26,6 +30,7 @@ EXPECTED_KEYS = {
     "fan_rpm",
     "fan_percent",
     "cpu_percent",
+    "cpu_temp_celsius",
     "mem_total_bytes",
     "mem_available_bytes",
     "swap_free_bytes",
@@ -159,6 +164,7 @@ def _sample(**overrides: Any) -> Sample:
         "fan_rpm": 1850,
         "fan_percent": 37.0,
         "cpu_percent": 12.5,
+        "cpu_temp_celsius": 52.3,
         "mem_total_bytes": 32749876 * 1024,
         "mem_available_bytes": 24589120 * 1024,
         "swap_free_bytes": 7001234 * 1024,
@@ -195,7 +201,7 @@ def _set_gpu_util(gpu_tree: Path, util: str) -> None:
 def test_to_dict_keys_match_schema_exactly() -> None:
     record = _sample().to_dict()
     assert set(record) == EXPECTED_KEYS
-    assert len(record) == 20
+    assert len(record) == 21
 
 
 def test_to_dict_timestamp_is_utc_iso_string() -> None:
@@ -242,11 +248,22 @@ def test_to_dict_gpu_power_watts_present_and_null_capable() -> None:
     assert json.loads(json.dumps(null_record)) == null_record
 
 
+def test_to_dict_cpu_temp_celsius_present_and_null_capable() -> None:
+    # Additive telemetry key: present with the fixture value, null when the
+    # hwmon source failed, and still valid JSON either way.
+    record = _sample().to_dict()
+    assert record["cpu_temp_celsius"] == 52.3
+    null_record = _sample(cpu_temp_celsius=None).to_dict()
+    assert null_record["cpu_temp_celsius"] is None
+    assert json.loads(json.dumps(null_record)) == null_record
+
+
 # --- Happy path and CPU delta state ---
 
 
 def test_collect_happy_path_populates_every_field(
     fake_gpu_tree: Path,
+    fake_cpu_hwmon_tree: Path,
     fake_proc_stat: ProcStatSnapshots,
     fake_meminfo: str,
     tmp_path: Path,
@@ -256,7 +273,7 @@ def test_collect_happy_path_populates_every_field(
     mem = tmp_path / "meminfo"
     mem.write_text(fake_meminfo)
     client = StubClient([_BUSY_STATE, _BUSY_STATE])
-    sampler = Sampler(_config(fake_gpu_tree), client, stat, mem)
+    sampler = Sampler(_config(fake_gpu_tree), client, stat, mem, hwmon_path=fake_cpu_hwmon_tree)
 
     first = sampler.collect(NOW)
     stat.write_text(fake_proc_stat.second)
@@ -275,6 +292,7 @@ def test_collect_happy_path_populates_every_field(
         fan_rpm=1850,
         fan_percent=37.0,
         cpu_percent=fake_proc_stat.expected_cpu_percent,
+        cpu_temp_celsius=52.3,  # fake_cpu_hwmon_tree k10temp temp1_input: 52300 milli-°C
         mem_total_bytes=32749876 * 1024,
         mem_available_bytes=24589120 * 1024,
         swap_free_bytes=7001234 * 1024,
@@ -303,7 +321,13 @@ def test_collect_cpu_delta_is_none_on_first_tick_then_percent(
     stat.write_text(fake_proc_stat.first)
     mem = tmp_path / "meminfo"
     mem.write_text(VALID_MEMINFO)
-    sampler = Sampler(_config(fake_gpu_tree), StubClient([_ZERO_STATE, _ZERO_STATE]), stat, mem)
+    sampler = Sampler(
+        _config(fake_gpu_tree),
+        StubClient([_ZERO_STATE, _ZERO_STATE]),
+        stat,
+        mem,
+        hwmon_path=_MISSING_HWMON,
+    )
 
     first = sampler.collect(NOW)
     assert first is not None
@@ -323,7 +347,9 @@ def test_gate_idle_gpu_with_zero_deltas_returns_none(
 ) -> None:
     _set_gpu_util(fake_gpu_tree, "0")
     stat, mem = proc_files
-    sampler = Sampler(_config(fake_gpu_tree), StubClient([_ZERO_STATE]), stat, mem)
+    sampler = Sampler(
+        _config(fake_gpu_tree), StubClient([_ZERO_STATE]), stat, mem, hwmon_path=_MISSING_HWMON
+    )
     assert sampler.collect(NOW) is None
 
 
@@ -331,7 +357,9 @@ def test_gate_busy_gpu_with_unavailable_llm_source_returns_sample(
     fake_gpu_tree: Path, proc_files: tuple[Path, Path]
 ) -> None:
     stat, mem = proc_files
-    sampler = Sampler(_config(fake_gpu_tree), StubClient([None]), stat, mem)
+    sampler = Sampler(
+        _config(fake_gpu_tree), StubClient([None]), stat, mem, hwmon_path=_MISSING_HWMON
+    )
     sample = sampler.collect(NOW)
     assert sample is not None
     assert sample.gpu_util_percent == 85.0
@@ -357,7 +385,9 @@ def test_gate_idle_gpu_with_nonzero_delta_returns_sample(
         cached_tokens_delta=None,
         completed_requests=(),
     )
-    sampler = Sampler(_config(fake_gpu_tree), StubClient([state]), stat, mem)
+    sampler = Sampler(
+        _config(fake_gpu_tree), StubClient([state]), stat, mem, hwmon_path=_MISSING_HWMON
+    )
     sample = sampler.collect(NOW)
     assert sample is not None
     assert sample.gpu_util_percent == 0.0
@@ -380,7 +410,9 @@ def test_gate_negative_delta_counts_as_activity(
         cached_tokens_delta=None,
         completed_requests=(),
     )
-    sampler = Sampler(_config(fake_gpu_tree), StubClient([state]), stat, mem)
+    sampler = Sampler(
+        _config(fake_gpu_tree), StubClient([state]), stat, mem, hwmon_path=_MISSING_HWMON
+    )
     sample = sampler.collect(NOW)
     assert sample is not None
     assert sample.prompt_tokens_delta == -5
@@ -391,7 +423,9 @@ def test_gate_missing_gpu_read_with_delta_returns_sample(
 ) -> None:
     missing_gpu = tmp_path / "missing-gpu"  # read_gpu degrades to all-None GpuStats
     stat, mem = proc_files
-    sampler = Sampler(_config(missing_gpu), StubClient([_BUSY_STATE]), stat, mem)
+    sampler = Sampler(
+        _config(missing_gpu), StubClient([_BUSY_STATE]), stat, mem, hwmon_path=_MISSING_HWMON
+    )
     sample = sampler.collect(NOW)
     assert sample is not None
     assert sample.gpu_util_percent is None
@@ -402,10 +436,14 @@ def test_gate_missing_gpu_read_with_delta_returns_sample(
 def test_gate_all_idle_returns_none(fake_gpu_tree: Path, proc_files: tuple[Path, Path]) -> None:
     _set_gpu_util(fake_gpu_tree, "0")
     stat, mem = proc_files
-    sampler = Sampler(_config(fake_gpu_tree), StubClient([_ZERO_STATE]), stat, mem)
+    sampler = Sampler(
+        _config(fake_gpu_tree), StubClient([_ZERO_STATE]), stat, mem, hwmon_path=_MISSING_HWMON
+    )
     assert sampler.collect(NOW) is None
 
-    sampler_none = Sampler(_config(fake_gpu_tree), StubClient([None]), stat, mem)
+    sampler_none = Sampler(
+        _config(fake_gpu_tree), StubClient([None]), stat, mem, hwmon_path=_MISSING_HWMON
+    )
     assert sampler_none.collect(NOW) is None
 
 
@@ -428,7 +466,9 @@ def test_gate_never_opens_on_busy_display_signal(
         cached_tokens_delta=512,  # nonzero cache activity alone must not gate
         completed_requests=(),
     )
-    sampler = Sampler(_config(fake_gpu_tree), StubClient([state, state]), stat, mem)
+    sampler = Sampler(
+        _config(fake_gpu_tree), StubClient([state, state]), stat, mem, hwmon_path=_MISSING_HWMON
+    )
 
     ungated = sampler.collect_sample(NOW)
     assert ungated.busy_slots == 2  # propagated for display
@@ -454,7 +494,9 @@ def test_collect_sample_returns_sample_on_idle_tick(
 ) -> None:
     _set_gpu_util(fake_gpu_tree, "0")
     stat, mem = proc_files
-    sampler = Sampler(_config(fake_gpu_tree), StubClient([state, state]), stat, mem)
+    sampler = Sampler(
+        _config(fake_gpu_tree), StubClient([state, state]), stat, mem, hwmon_path=_MISSING_HWMON
+    )
 
     sample = sampler.collect_sample(NOW)
     assert sample is not None  # collect_sample never applies the gate
@@ -491,7 +533,9 @@ def test_collect_sample_propagates_none_deltas_and_gate_stays_closed(
     # slots / phase never gate on their own (ADR 0002).
     _set_gpu_util(fake_gpu_tree, "0")
     stat, mem = proc_files
-    sampler = Sampler(_config(fake_gpu_tree), StubClient([state, state]), stat, mem)
+    sampler = Sampler(
+        _config(fake_gpu_tree), StubClient([state, state]), stat, mem, hwmon_path=_MISSING_HWMON
+    )
 
     sample = sampler.collect_sample(NOW)
     assert sample is not None  # collect_sample never applies the gate
@@ -513,7 +557,9 @@ def test_collect_sample_and_collect_agree_on_busy_tick(
     stat, mem = proc_files
 
     def _fresh_sampler() -> Sampler:
-        return Sampler(_config(fake_gpu_tree), StubClient([_BUSY_STATE]), stat, mem)
+        return Sampler(
+            _config(fake_gpu_tree), StubClient([_BUSY_STATE]), stat, mem, hwmon_path=_MISSING_HWMON
+        )
 
     sample = _fresh_sampler().collect_sample(NOW)
     gated = _fresh_sampler().collect(NOW)
@@ -541,7 +587,9 @@ def test_collect_sample_propagates_llm_display_fields(
         cached_tokens_delta=3,
         completed_requests=(),
     )
-    sampler = Sampler(_config(fake_gpu_tree), StubClient([state]), stat, mem)
+    sampler = Sampler(
+        _config(fake_gpu_tree), StubClient([state]), stat, mem, hwmon_path=_MISSING_HWMON
+    )
 
     sample = sampler.collect_sample(NOW)
     assert sample.busy_slots == 2
@@ -561,7 +609,9 @@ def test_collect_sample_llm_fields_zero_stay_zero(
 ) -> None:
     _set_gpu_util(fake_gpu_tree, "0")
     stat, mem = proc_files
-    sampler = Sampler(_config(fake_gpu_tree), StubClient([_ZERO_STATE]), stat, mem)
+    sampler = Sampler(
+        _config(fake_gpu_tree), StubClient([_ZERO_STATE]), stat, mem, hwmon_path=_MISSING_HWMON
+    )
 
     sample = sampler.collect_sample(NOW)
     assert sample.busy_slots == 0  # idle server: distinct from None (unreachable)
@@ -575,7 +625,9 @@ def test_collect_sample_llm_fields_none_when_unreachable(
 ) -> None:
     _set_gpu_util(fake_gpu_tree, "0")
     stat, mem = proc_files
-    sampler = Sampler(_config(fake_gpu_tree), StubClient([None]), stat, mem)
+    sampler = Sampler(
+        _config(fake_gpu_tree), StubClient([None]), stat, mem, hwmon_path=_MISSING_HWMON
+    )
 
     sample = sampler.collect_sample(NOW)
     assert sample.busy_slots is None
@@ -596,7 +648,9 @@ def test_drain_requests_empty_by_default(
     fake_gpu_tree: Path, proc_files: tuple[Path, Path]
 ) -> None:
     stat, mem = proc_files
-    sampler = Sampler(_config(fake_gpu_tree), StubClient([_BUSY_STATE]), stat, mem)
+    sampler = Sampler(
+        _config(fake_gpu_tree), StubClient([_BUSY_STATE]), stat, mem, hwmon_path=_MISSING_HWMON
+    )
     assert sampler.drain_requests() == ()
 
 
@@ -615,7 +669,9 @@ def test_drain_requests_returns_buffered_summaries_once(
         cached_tokens_delta=None,
         completed_requests=(_SUMMARY,),
     )
-    sampler = Sampler(_config(fake_gpu_tree), StubClient([state]), stat, mem)
+    sampler = Sampler(
+        _config(fake_gpu_tree), StubClient([state]), stat, mem, hwmon_path=_MISSING_HWMON
+    )
 
     sampler.collect_sample(NOW)
     assert sampler.drain_requests() == (_SUMMARY,)
@@ -648,7 +704,9 @@ def test_drain_requests_accumulates_across_ticks(
         cached_tokens_delta=None,
         completed_requests=(_SUMMARY,),
     )
-    sampler = Sampler(_config(fake_gpu_tree), StubClient([first, second]), stat, mem)
+    sampler = Sampler(
+        _config(fake_gpu_tree), StubClient([first, second]), stat, mem, hwmon_path=_MISSING_HWMON
+    )
 
     sampler.collect_sample(NOW)
     assert sampler.drain_requests() == ()  # nothing completed on tick 1
@@ -674,7 +732,9 @@ def test_gated_collect_still_buffers_summaries(
         cached_tokens_delta=0,
         completed_requests=(_SUMMARY,),
     )
-    sampler = Sampler(_config(fake_gpu_tree), StubClient([state]), stat, mem)
+    sampler = Sampler(
+        _config(fake_gpu_tree), StubClient([state]), stat, mem, hwmon_path=_MISSING_HWMON
+    )
 
     assert sampler.collect(NOW) is None  # gated out
     assert sampler.drain_requests() == (_SUMMARY,)  # but buffered and drainable
@@ -688,7 +748,11 @@ def test_collect_survives_missing_proc_stat(
 ) -> None:
     _, mem = proc_files
     sampler = Sampler(
-        _config(fake_gpu_tree), StubClient([_ZERO_STATE]), tmp_path / "missing-stat", mem
+        _config(fake_gpu_tree),
+        StubClient([_ZERO_STATE]),
+        tmp_path / "missing-stat",
+        mem,
+        hwmon_path=_MISSING_HWMON,
     )
     sample = sampler.collect(NOW)
     assert sample is not None  # busy GPU still passes the gate
@@ -710,7 +774,9 @@ def test_collect_survives_malformed_proc_stat(
     stat = tmp_path / "stat"
     stat.write_text(content)
     _, mem = proc_files
-    sampler = Sampler(_config(fake_gpu_tree), StubClient([_ZERO_STATE]), stat, mem)
+    sampler = Sampler(
+        _config(fake_gpu_tree), StubClient([_ZERO_STATE]), stat, mem, hwmon_path=_MISSING_HWMON
+    )
     sample = sampler.collect(NOW)
     assert sample is not None
     assert sample.cpu_percent is None
@@ -723,7 +789,13 @@ def test_collect_preserves_cpu_prev_state_across_failed_read(
     stat = tmp_path / "stat"
     _, mem = proc_files
     stat.write_text("cpu  100 0 0 900 0 0 0 0\n")  # stat A
-    sampler = Sampler(_config(fake_gpu_tree), StubClient([_ZERO_STATE] * 3), stat, mem)
+    sampler = Sampler(
+        _config(fake_gpu_tree),
+        StubClient([_ZERO_STATE] * 3),
+        stat,
+        mem,
+        hwmon_path=_MISSING_HWMON,
+    )
 
     first = sampler.collect(NOW)
     assert first is not None  # busy GPU passes the gate
@@ -752,7 +824,11 @@ def test_collect_survives_missing_meminfo(
 ) -> None:
     stat, _ = proc_files
     sampler = Sampler(
-        _config(fake_gpu_tree), StubClient([_ZERO_STATE]), stat, tmp_path / "missing-meminfo"
+        _config(fake_gpu_tree),
+        StubClient([_ZERO_STATE]),
+        stat,
+        tmp_path / "missing-meminfo",
+        hwmon_path=_MISSING_HWMON,
     )
     sample = sampler.collect(NOW)
     assert sample is not None
@@ -760,6 +836,25 @@ def test_collect_survives_missing_meminfo(
     assert sample.mem_available_bytes is None
     assert sample.swap_free_bytes is None
     assert sample.cpu_percent is None  # unrelated source unaffected
+
+
+def test_collect_missing_hwmon_root_degrades_cpu_temp_to_none(
+    fake_gpu_tree: Path, proc_files: tuple[Path, Path], tmp_path: Path
+) -> None:
+    stat, mem = proc_files
+    sampler = Sampler(
+        _config(fake_gpu_tree),
+        StubClient([_BUSY_STATE]),
+        stat,
+        mem,
+        hwmon_path=tmp_path / "no-such-hwmon",  # read_cpu_temp never raises: degrades to None
+    )
+    sample = sampler.collect(NOW)
+    assert sample is not None  # busy GPU still passes the gate
+    assert sample.cpu_temp_celsius is None
+    assert sample.gpu_util_percent == 85.0  # unrelated sources stay populated
+    assert sample.tokens_per_second == 95.26
+    assert sample.mem_total_bytes == 32749876 * 1024
 
 
 def test_collect_sample_source_failure_returns_none_fields_without_raising(
@@ -773,6 +868,7 @@ def test_collect_sample_source_failure_returns_none_fields_without_raising(
         StubClient([None]),  # /slots endpoint unavailable
         stat,
         tmp_path / "missing-meminfo",
+        hwmon_path=_MISSING_HWMON,
     )
 
     sample = sampler.collect_sample(NOW)  # must not raise on any source failure
@@ -786,6 +882,7 @@ def test_collect_sample_source_failure_returns_none_fields_without_raising(
     assert sample.fan_rpm is None
     assert sample.fan_percent is None
     assert sample.cpu_percent is None
+    assert sample.cpu_temp_celsius is None
     assert sample.mem_total_bytes is None
     assert sample.mem_available_bytes is None
     assert sample.swap_free_bytes is None
@@ -820,7 +917,9 @@ def test_collect_sanitizes_non_finite_llm_rates(
         cached_tokens_delta=64,
         completed_requests=(),
     )
-    sampler = Sampler(_config(fake_gpu_tree), StubClient([state]), stat, mem)
+    sampler = Sampler(
+        _config(fake_gpu_tree), StubClient([state]), stat, mem, hwmon_path=_MISSING_HWMON
+    )
     sample = sampler.collect(NOW)
     assert sample is not None
     assert sample.tokens_per_second is None
@@ -852,5 +951,7 @@ def test_non_finite_rates_never_count_as_activity(
         cached_tokens_delta=0,
         completed_requests=(),
     )
-    sampler = Sampler(_config(fake_gpu_tree), StubClient([state]), stat, mem)
+    sampler = Sampler(
+        _config(fake_gpu_tree), StubClient([state]), stat, mem, hwmon_path=_MISSING_HWMON
+    )
     assert sampler.collect(NOW) is None

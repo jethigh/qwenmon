@@ -60,15 +60,65 @@ class FakeOpener:
 
 @pytest.fixture
 def fake_gpu_tree(tmp_path: Path) -> Path:
-    """Fake amdgpu sysfs device directory with realistic node values."""
+    """Fake amdgpu sysfs device directory with realistic node values.
+
+    Also carries a ``uevent`` node (driver + PCI ID); ``read_gpu`` ignores it —
+    only ``read_gpu_name`` parses it.
+    """
     (tmp_path / "gpu_busy_percent").write_text("85\n")
     (tmp_path / "mem_info_vram_used").write_text("4563402752\n")
     (tmp_path / "mem_info_vram_total").write_text("12884901888\n")
+    (tmp_path / "uevent").write_text("DRIVER=amdgpu\nPCI_ID=1002:747E\n")
     hwmon = tmp_path / "hwmon" / "hwmon0"
     hwmon.mkdir(parents=True)
     (hwmon / "temp1_input").write_text("58500\n")
     (hwmon / "power1_average").write_text("75500000\n")  # µW → 75.5 W
     (hwmon / "fan1_input").write_text("1850\n")
+    return tmp_path
+
+
+@pytest.fixture
+def fake_pci_ids(tmp_path: Path) -> Path:
+    """Small synthetic pci.ids database with real tab indentation.
+
+    Contains a comment, a decoy vendor (``8086``) listing a device whose did
+    collides with the AMD target ``747e`` (proves vendor scoping), the target
+    vendor ``1002`` with devices ``2345``/``747e``, a two-tab subdevice line
+    under ``747e`` that must never shadow the device line, and a decoy device
+    with a different did after it.
+    """
+    db = tmp_path / "pci.ids"
+    db.write_text(
+        "# Synthetic pci.ids for tests\n"
+        ";\n"
+        "8086  Intel Corporation\n"
+        "\t747e  Decoy device with colliding did\n"
+        "1002  Advanced Micro Devices, Inc. [AMD/ATI]\n"
+        "\t2345  Navi 31 [Radeon Pro W7800]\n"
+        "\t747e  Navi 32 [Radeon RX 7700 XT / 7800 XT]\n"
+        "\t\t1002  Navi 32 [sub]\n"
+        "\t9999  Decoy device after the block\n"
+    )
+    return db
+
+
+@pytest.fixture
+def fake_cpu_hwmon_tree(tmp_path: Path) -> Path:
+    """Fake ``/sys/class/hwmon`` root with a k10temp sensor and an unrelated decoy.
+
+    ``hwmon0`` is a k10temp (AMD Ryzen) sensor at 52300 milli-°C (52.3 °C);
+    ``hwmon1`` is an nvme sensor that name-matching readers must ignore.
+    Returns the root directory itself, mirroring the real ``/sys/class/hwmon``
+    layout where the ``hwmon*`` sensor directories live directly inside it.
+    """
+    hwmon0 = tmp_path / "hwmon0"
+    hwmon0.mkdir()
+    (hwmon0 / "name").write_text("k10temp\n")
+    (hwmon0 / "temp1_input").write_text("52300\n")
+    hwmon1 = tmp_path / "hwmon1"
+    hwmon1.mkdir()
+    (hwmon1 / "name").write_text("nvme\n")
+    (hwmon1 / "temp1_input").write_text("40000\n")
     return tmp_path
 
 

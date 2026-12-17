@@ -15,19 +15,21 @@ from typing import Any
 
 import pytest
 from textual.containers import Vertical
-from textual.widgets import Footer, Header, OptionList, Sparkline, Static
+from textual.widgets import Footer, Header, Input, OptionList, Sparkline, Static
 
 from qwenmon.config import Config
 from qwenmon.llm import RequestSummary, SlotState
 from qwenmon.sampler import Sample
 from qwenmon.tui import (
     _HISTORY_WINDOW,
+    ConfigModal,
     QwenmonTui,
     ThemePicker,
     _avg,
     _bar,
     _context_usage,
     _format_delta,
+    _format_log_lines,
     _format_rate,
     _format_sample_time,
     _format_slot_row,
@@ -35,6 +37,8 @@ from qwenmon.tui import (
     _metrics_status,
     _model_line,
     _server_label,
+    _short_cpu_name,
+    _short_gpu_name,
     format_bytes,
     format_float,
     format_percent,
@@ -80,6 +84,7 @@ def _fixed_sample(**overrides: object) -> Sample:
         "fan_rpm": 1850,
         "fan_percent": 46.3,
         "cpu_percent": 12.5,
+        "cpu_temp_celsius": 52.3,
         "mem_total_bytes": 33535873024,  # 32749876 kB in bytes
         "mem_available_bytes": 25179258880,  # 24589120 kB in bytes
         "swap_free_bytes": 7169263616,  # 7001234 kB in bytes
@@ -107,6 +112,7 @@ def _all_none_sample(**overrides: object) -> Sample:
         "fan_rpm": None,
         "fan_percent": None,
         "cpu_percent": None,
+        "cpu_temp_celsius": None,
         "mem_total_bytes": None,
         "mem_available_bytes": None,
         "swap_free_bytes": None,
@@ -253,14 +259,40 @@ def test_dashboard_renders_all_fields(tmp_path: Path) -> None:
             assert "slot 0 · decode · 429/2048 · dec 396 · cache 128" in _field_text(app, "slots")
             # system strip
             assert "12.5%" in _field_text(app, "cpu")
+            assert "52.3" in _field_text(app, "cpu-temp")
+            assert "°C" in _field_text(app, "cpu-temp")
             assert "7.8 GiB" in _field_text(app, "ram")
-            assert "23.5 GiB" in _field_text(app, "ram")
+            # The denominator is total (31.2 GiB), never available (23.5 GiB).
+            assert "31.2 GiB" in _field_text(app, "ram")
+            assert "23.5 GiB" not in _field_text(app, "ram")
             # The RAM readout row carries a block bar (~25% → 2-3/10 filled).
             assert "█" in _field_text(app, "ram")
             assert "6.7 GiB" in _field_text(app, "swap")
             # header subtitle: sample timestamp · metrics status
             assert "12:00:00 UTC" in app.sub_title
             assert "ok · busy (2)" in app.sub_title
+
+    asyncio.run(scenario())
+
+
+def test_ram_row_renders_total_not_available(tmp_path: Path) -> None:
+    """The RAM row's denominator is ``mem_total_bytes``, never ``mem_available_bytes``.
+
+    Regression: the row used to render used/available, so a 32 GB machine with
+    ~25 GB free showed free memory as the "max" (``6.5 GiB/23.3 GiB``).
+    """
+    sampler = _FixedSampler(
+        _fixed_sample(mem_total_bytes=32_000_000_000, mem_available_bytes=25_000_000_000)
+    )
+
+    async def scenario() -> None:
+        app = QwenmonTui(_config(tmp_path), sampler)
+        async with app.run_test() as pilot:
+            await _wait_until(lambda: "85.5%" in _field_text(app, "gpu-util"))
+            await pilot.pause()
+            ram = _field_text(app, "ram")
+            assert "6.5 GiB/29.8 GiB" in ram, ram  # used/total
+            assert "23.3 GiB" not in ram, ram  # available is never the denominator
 
     asyncio.run(scenario())
 
@@ -283,6 +315,7 @@ def test_all_none_sample_renders_na(tmp_path: Path) -> None:
                 "gpu-temp",
                 "fan",
                 "cpu",
+                "cpu-temp",
                 "ram",
                 "swap",
                 "phase",
@@ -611,6 +644,24 @@ def test_server_label() -> None:
     assert _server_label("http://example.com:notaport/metrics") == "llama-server"
 
 
+def test_short_cpu_name() -> None:
+    """CPU names shorten generically: markers, ``@ freq``, ``-Core Processor``, CPU token."""
+    assert _short_cpu_name("AMD Ryzen 5 5600X 6-Core Processor") == "AMD Ryzen 5 5600X"
+    assert _short_cpu_name("Intel(R) Core(TM) i7-9750H CPU @ 2.60GHz") == "Intel Core i7-9750H"
+    assert _short_cpu_name("AMD EPYC 7763 64-Core Processor") == "AMD EPYC 7763"
+    # Unrecognized formats pass through with only the whitespace collapsed.
+    assert _short_cpu_name("Some   Unknown   Processor") == "Some Unknown Processor"
+    assert _short_cpu_name("  Sparse   Name  ") == "Sparse Name"
+
+
+def test_short_gpu_name() -> None:
+    """GPU names prefer the first bracket's first `` / `` alternative; no brackets pass through."""
+    assert _short_gpu_name("Navi 32 [Radeon RX 7700 XT / 7800 XT]") == "Radeon RX 7700 XT"
+    assert _short_gpu_name("GM204 [GeForce GTX 970]") == "GeForce GTX 970"
+    # No bracket group: the raw name is unchanged.
+    assert _short_gpu_name("Zotac 3060 Ti") == "Zotac 3060 Ti"
+
+
 def test_config_line_removed(tmp_path: Path) -> None:
     """The old Config-derived line is gone: no ``#config-line`` widget exists."""
     sampler = _FixedSampler(_fixed_sample())
@@ -741,16 +792,17 @@ def test_worker_picks_up_interval_change(tmp_path: Path) -> None:
     asyncio.run(scenario())
 
 
-def test_footer_initial_theme_label(tmp_path: Path) -> None:
-    """Without a theme file the footer shows Textual's default theme name."""
+def test_footer_no_theme_label(tmp_path: Path) -> None:
+    """The footer shows the static theme binding label, never the theme name."""
     sampler = _FixedSampler(_fixed_sample())
 
     async def scenario() -> None:
         app = QwenmonTui(_config(tmp_path), sampler, theme_path=tmp_path / "missing" / "tui-theme")
         async with app.run_test() as pilot:
-            await _wait_until(lambda: "theme: textual-dark" in _footer_text(app))
+            await _await_first_sample(app)
             await pilot.pause()
             assert app.theme == "textual-dark"
+            assert "textual-dark" not in _footer_text(app)
             assert app.is_running
 
     asyncio.run(scenario())
@@ -763,7 +815,7 @@ def test_t_opens_theme_picker(tmp_path: Path) -> None:
     async def scenario() -> None:
         app = QwenmonTui(_config(tmp_path), sampler, theme_path=tmp_path / "tui-theme")
         async with app.run_test() as pilot:
-            await _wait_until(lambda: "theme: textual-dark" in _footer_text(app))
+            await _await_first_sample(app)
             await pilot.press("t")
             await pilot.pause()
             # The modal lives on top of the screen stack.
@@ -779,15 +831,15 @@ def test_t_opens_theme_picker(tmp_path: Path) -> None:
     asyncio.run(scenario())
 
 
-def test_selecting_theme_updates_state_footer_and_file(tmp_path: Path) -> None:
-    """Choosing a theme applies it, updates the footer, and persists the name."""
+def test_selecting_theme_updates_state_and_file(tmp_path: Path) -> None:
+    """Choosing a theme applies it and persists the name."""
     sampler = _FixedSampler(_fixed_sample())
     theme_path = tmp_path / "config" / "tui-theme"
 
     async def scenario() -> None:
         app = QwenmonTui(_config(tmp_path), sampler, theme_path=theme_path)
         async with app.run_test() as pilot:
-            await _wait_until(lambda: "theme: textual-dark" in _footer_text(app))
+            await _await_first_sample(app)
             await pilot.press("t")
             await pilot.pause()
             options = app.screen.query_one("#theme-options", OptionList)
@@ -796,7 +848,6 @@ def test_selecting_theme_updates_state_footer_and_file(tmp_path: Path) -> None:
             await pilot.pause()
             assert app.theme == "nord"
             assert not app.screen.query("#theme-options")  # picker popped
-            await _wait_until(lambda: "theme: nord" in _footer_text(app))
             # The choice persisted: one line with the theme name (the parent
             # directory was created on demand).
             await _wait_until(lambda: theme_path.exists())
@@ -807,14 +858,14 @@ def test_selecting_theme_updates_state_footer_and_file(tmp_path: Path) -> None:
 
 
 def test_theme_picker_escape_cancels(tmp_path: Path) -> None:
-    """Escape dismisses the picker: theme, footer, and config file all untouched."""
+    """Escape dismisses the picker: theme state and config file untouched."""
     sampler = _FixedSampler(_fixed_sample())
     theme_path = tmp_path / "tui-theme"
 
     async def scenario() -> None:
         app = QwenmonTui(_config(tmp_path), sampler, theme_path=theme_path)
         async with app.run_test() as pilot:
-            await _wait_until(lambda: "theme: textual-dark" in _footer_text(app))
+            await _await_first_sample(app)
             await pilot.press("t")
             await pilot.pause()
             options = app.screen.query_one("#theme-options", OptionList)
@@ -822,7 +873,6 @@ def test_theme_picker_escape_cancels(tmp_path: Path) -> None:
             await pilot.press("escape")
             await pilot.pause()
             assert app.theme == "textual-dark"
-            assert "theme: textual-dark" in _footer_text(app)
             assert not theme_path.exists()
             assert app.is_running
 
@@ -830,7 +880,7 @@ def test_theme_picker_escape_cancels(tmp_path: Path) -> None:
 
 
 def test_saved_theme_restored_on_mount(tmp_path: Path) -> None:
-    """A saved theme name is restored at mount and shown in the footer."""
+    """A saved theme name is restored at mount."""
     sampler = _FixedSampler(_fixed_sample())
     theme_path = tmp_path / "tui-theme"
     theme_path.write_text("nord\n")
@@ -838,7 +888,7 @@ def test_saved_theme_restored_on_mount(tmp_path: Path) -> None:
     async def scenario() -> None:
         app = QwenmonTui(_config(tmp_path), sampler, theme_path=theme_path)
         async with app.run_test() as pilot:
-            await _wait_until(lambda: "theme: nord" in _footer_text(app))
+            await _await_first_sample(app)
             await pilot.pause()
             assert app.theme == "nord"
             assert app.is_running
@@ -855,7 +905,7 @@ def test_unknown_saved_theme_keeps_default(tmp_path: Path) -> None:
     async def scenario() -> None:
         app = QwenmonTui(_config(tmp_path), sampler, theme_path=theme_path)
         async with app.run_test() as pilot:
-            await _wait_until(lambda: "theme: textual-dark" in _footer_text(app))
+            await _await_first_sample(app)
             await pilot.pause()
             assert app.theme == "textual-dark"
             assert app.is_running
@@ -873,7 +923,7 @@ def test_unwritable_theme_path_never_crashes(tmp_path: Path) -> None:
     async def scenario() -> None:
         app = QwenmonTui(_config(tmp_path), sampler, theme_path=theme_path)
         async with app.run_test() as pilot:
-            await _wait_until(lambda: "theme: textual-dark" in _footer_text(app))
+            await _await_first_sample(app)
             await pilot.press("t")
             await pilot.pause()
             options = app.screen.query_one("#theme-options", OptionList)
@@ -881,10 +931,309 @@ def test_unwritable_theme_path_never_crashes(tmp_path: Path) -> None:
             await pilot.press("enter")
             await pilot.pause()
             assert app.theme == "nord"
-            await _wait_until(lambda: "theme: nord" in _footer_text(app))
             assert app.is_running
             await pilot.press("q")
             await _wait_until(lambda: not app.is_running)
+
+    asyncio.run(scenario())
+
+
+def test_format_log_lines_unconfigured() -> None:
+    """``None`` and empty paths render the configuration hint."""
+    assert _format_log_lines(None) == "log not configured — press c"
+    assert _format_log_lines("") == "log not configured — press c"
+
+
+def test_format_log_lines_missing_file(tmp_path: Path) -> None:
+    """A missing log file renders ``n/a``; the helper never raises."""
+    assert _format_log_lines(str(tmp_path / "missing.log")) == "n/a"
+
+
+def test_format_log_lines_tail_window(tmp_path: Path) -> None:
+    """More lines than ``tail``: exactly the last ``tail`` lines, in order."""
+    log = tmp_path / "llama.log"
+    log.write_text("".join(f"line {i}\n" for i in range(25)))
+    assert _format_log_lines(str(log)).splitlines() == [f"line {i}" for i in range(15, 25)]
+    # A custom window size works too.
+    assert _format_log_lines(str(log), tail=3) == "line 22\nline 23\nline 24"
+
+
+def test_format_log_lines_fewer_than_tail(tmp_path: Path) -> None:
+    """Fewer lines than ``tail``: all of them, trailing whitespace stripped."""
+    log = tmp_path / "llama.log"
+    log.write_text("alpha   \n  beta\n gamma\t\n")
+    assert _format_log_lines(str(log)) == "alpha\n  beta\n gamma"
+
+
+def test_format_log_lines_empty_file(tmp_path: Path) -> None:
+    """An existing but empty log file renders its own placeholder."""
+    log = tmp_path / "llama.log"
+    log.write_text("")
+    assert _format_log_lines(str(log)) == "log is empty"
+
+
+def test_format_log_lines_unreadable_never_raises(tmp_path: Path) -> None:
+    """A directory path and undecodable bytes both render ``n/a``; never raises."""
+    assert _format_log_lines(str(tmp_path)) == "n/a"  # IsADirectoryError (OSError)
+    binary = tmp_path / "binary.log"
+    binary.write_bytes(b"\xff\xfe garbage \x81\x81")
+    assert _format_log_lines(str(binary)) == "n/a"  # UnicodeDecodeError
+
+
+def test_c_opens_config_modal_prefilled(tmp_path: Path) -> None:
+    """``c`` opens the config modal with the current log path pre-filled."""
+    log_path = tmp_path / "saved.log"
+    config_path = tmp_path / "tui-log-path"
+    config_path.write_text(f"{log_path}\n")
+    sampler = _FixedSampler(_fixed_sample())
+
+    async def scenario() -> None:
+        app = QwenmonTui(_config(tmp_path), sampler, log_config_path=config_path)
+        async with app.run_test() as pilot:
+            await pilot.press("c")
+            await pilot.pause()
+            modal = app.screen
+            assert isinstance(modal, ConfigModal)
+            assert modal.query_one("#config-panel").border_title == "Configuration"
+            assert modal.query_one("#config-input", Input).value == str(log_path)
+            await pilot.press("escape")
+            await pilot.pause()
+            assert not app.screen.query("#config-input")
+            assert app.is_running
+
+    asyncio.run(scenario())
+
+
+def test_config_enter_applies_and_persists(tmp_path: Path) -> None:
+    """Enter applies the stripped path: state, config file, and visible section."""
+    log_file = tmp_path / "llama.log"
+    log_file.write_text("slot 0 ready\n")
+    config_path = tmp_path / "config" / "tui-log-path"
+    sampler = _FixedSampler(_fixed_sample())
+
+    async def scenario() -> None:
+        app = QwenmonTui(_config(tmp_path), sampler, log_config_path=config_path)
+        async with app.run_test() as pilot:
+            await _await_first_sample(app)
+            await pilot.press("l")  # show the log section
+            await pilot.pause()
+            assert app.query_one("#log-panel").display
+            assert _field_text(app, "log") == "log not configured — press c"
+            await pilot.press("c")
+            await pilot.pause()
+            modal = app.screen
+            assert isinstance(modal, ConfigModal)
+            modal.query_one("#config-input", Input).value = f"  {log_file}  "
+            await pilot.press("enter")
+            await pilot.pause()
+            # Applied: stripped, stored, persisted (parent dir created on demand).
+            assert app._log_path == str(log_file)
+            assert not app.screen.query("#config-input")  # modal popped
+            await _wait_until(lambda: config_path.exists())
+            assert config_path.read_text() == f"{log_file}\n"
+            # The visible section re-rendered with the new path's content.
+            assert _field_text(app, "log") == "slot 0 ready"
+            assert app.is_running
+
+    asyncio.run(scenario())
+
+
+def test_config_escape_is_noop(tmp_path: Path) -> None:
+    """Escape dismisses the modal: nothing stored, nothing persisted."""
+    config_path = tmp_path / "tui-log-path"
+    sampler = _FixedSampler(_fixed_sample())
+
+    async def scenario() -> None:
+        app = QwenmonTui(_config(tmp_path), sampler, log_config_path=config_path)
+        async with app.run_test() as pilot:
+            await _await_first_sample(app)
+            await pilot.press("c")
+            await pilot.pause()
+            modal = app.screen
+            assert isinstance(modal, ConfigModal)
+            modal.query_one("#config-input", Input).value = "/not/stored"
+            await pilot.press("escape")
+            await pilot.pause()
+            assert app._log_path is None
+            assert not config_path.exists()
+            assert app.is_running
+
+    asyncio.run(scenario())
+
+
+def test_saved_log_path_restored_on_mount(tmp_path: Path) -> None:
+    """A saved log path is restored at mount and feeds the log section."""
+    log_file = tmp_path / "llama.log"
+    log_file.write_text("hello from the log\n")
+    config_path = tmp_path / "tui-log-path"
+    config_path.write_text(f"{log_file}\n")
+    sampler = _FixedSampler(_fixed_sample())
+
+    async def scenario() -> None:
+        app = QwenmonTui(_config(tmp_path), sampler, log_config_path=config_path)
+        async with app.run_test() as pilot:
+            await _await_first_sample(app)
+            await pilot.pause()
+            assert app._log_path == str(log_file)
+            await pilot.press("l")
+            await pilot.pause()
+            assert _field_text(app, "log") == "hello from the log"
+            assert app.is_running
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("content", ["", "   \n", "\n"])
+def test_empty_log_path_config_means_unset(tmp_path: Path, content: str) -> None:
+    """An empty/whitespace-only config file leaves the log path unset."""
+    config_path = tmp_path / "tui-log-path"
+    config_path.write_text(content)
+    sampler = _FixedSampler(_fixed_sample())
+
+    async def scenario() -> None:
+        app = QwenmonTui(_config(tmp_path), sampler, log_config_path=config_path)
+        async with app.run_test() as pilot:
+            await _await_first_sample(app)
+            await pilot.pause()
+            assert app._log_path is None
+            assert app.is_running
+
+    asyncio.run(scenario())
+
+
+def test_log_panel_hidden_by_default(tmp_path: Path) -> None:
+    """The log section exists below the llama-server panel but starts hidden."""
+    sampler = _FixedSampler(_fixed_sample())
+
+    async def scenario() -> None:
+        app = QwenmonTui(_config(tmp_path), sampler)
+        async with app.run_test():
+            panel = app.query_one("#log-panel", Vertical)
+            assert not panel.display
+            assert app.query("#log-panel #log")
+            # A sibling of #llm-panel inside #content, yielded after it.
+            content = app.query_one("#content")
+            assert [child.id for child in content.children] == ["panels", "llm-panel", "log-panel"]
+            assert panel.border_title == "llama-server log"
+
+    asyncio.run(scenario())
+
+
+def test_l_toggles_log_panel(tmp_path: Path) -> None:
+    """``l`` flips the log section's visibility on and off."""
+    sampler = _FixedSampler(_fixed_sample())
+
+    async def scenario() -> None:
+        app = QwenmonTui(_config(tmp_path), sampler)
+        async with app.run_test() as pilot:
+            await _await_first_sample(app)
+            await pilot.pause()
+            panel = app.query_one("#log-panel")
+            assert not panel.display
+            await pilot.press("l")
+            await pilot.pause()
+            assert panel.display
+            await pilot.press("l")
+            await pilot.pause()
+            assert not panel.display
+            assert app.is_running
+
+    asyncio.run(scenario())
+
+
+def test_log_panel_shows_last_lines_and_refreshes(tmp_path: Path) -> None:
+    """With a configured log, ``#log`` shows the last 10 lines and re-reads per tick."""
+    log_file = tmp_path / "llama.log"
+    log_file.write_text("".join(f"line {i}\n" for i in range(15)))
+    config_path = tmp_path / "tui-log-path"
+    config_path.write_text(f"{log_file}\n")
+    sampler = _FixedSampler(_fixed_sample())
+
+    async def scenario() -> None:
+        # interval 3600 → the worker posts exactly one sample; the updated
+        # sample is fed directly on the UI thread (single writer, no race).
+        app = QwenmonTui(_config(tmp_path, interval=3600.0), sampler, log_config_path=config_path)
+        async with app.run_test() as pilot:
+            await _await_first_sample(app)
+            await pilot.pause()
+            await pilot.press("l")
+            await pilot.pause()
+            assert _field_text(app, "log") == "\n".join(f"line {i}" for i in range(5, 15))
+            # The file changes; applying a new sample re-reads it.
+            log_file.write_text("".join(f"line {i}\n" for i in range(100, 120)))
+            app._apply_sample(_fixed_sample())
+            await pilot.pause()
+            assert _field_text(app, "log") == "\n".join(f"line {i}" for i in range(110, 120))
+            assert app.is_running
+
+    asyncio.run(scenario())
+
+
+def test_log_panel_wraps_long_lines(tmp_path: Path) -> None:
+    """A log line wider than the panel wraps inside it instead of overflowing."""
+    long_line = "W" * 200  # far wider than run_test()'s default 80-column terminal
+    log_file = tmp_path / "llama.log"
+    log_file.write_text(f"short one\n{long_line}\nshort two\n")
+    config_path = tmp_path / "tui-log-path"
+    config_path.write_text(f"{log_file}\n")
+    sampler = _FixedSampler(_fixed_sample())
+
+    async def scenario() -> None:
+        app = QwenmonTui(_config(tmp_path), sampler, log_config_path=config_path)
+        async with app.run_test() as pilot:
+            await _await_first_sample(app)
+            await pilot.press("l")
+            await pilot.pause()
+            await pilot.pause()
+            log = app.query_one("#log", Static)
+            panel = app.query_one("#log-panel", Vertical)
+            # The content is unchanged: wrapping is visual, the text stays whole.
+            plain = _field_text(app, "log")
+            assert plain == f"short one\n{long_line}\nshort two"
+            # The widget is bounded by the panel (no overflow past its border)...
+            assert log.region.width <= panel.region.width
+            # ...and the wrapped line takes extra visual rows: a 200-char line
+            # inside the ~72-column panel spans 3 rows, so 3 raw lines render
+            # taller than 3.
+            assert log.virtual_size.height > len(plain.splitlines())
+            assert app.is_running
+
+    asyncio.run(scenario())
+
+
+def test_log_panel_unset_path_shows_hint(tmp_path: Path) -> None:
+    """With no configured path, the visible log section shows the hint."""
+    sampler = _FixedSampler(_fixed_sample())
+
+    async def scenario() -> None:
+        app = QwenmonTui(_config(tmp_path), sampler, log_config_path=tmp_path / "missing-config")
+        async with app.run_test() as pilot:
+            await _await_first_sample(app)
+            await pilot.pause()
+            await pilot.press("l")
+            await pilot.pause()
+            assert _field_text(app, "log") == "log not configured — press c"
+            assert app.is_running
+
+    asyncio.run(scenario())
+
+
+def test_log_panel_bracket_lines_survive_markup(tmp_path: Path) -> None:
+    """Log lines with brackets render verbatim (the log Static is markup-free)."""
+    log_file = tmp_path / "llama.log"
+    log_file.write_text("[tag] loading model (slot=0)\n")
+    config_path = tmp_path / "tui-log-path"
+    config_path.write_text(f"{log_file}\n")
+    sampler = _FixedSampler(_fixed_sample())
+
+    async def scenario() -> None:
+        app = QwenmonTui(_config(tmp_path), sampler, log_config_path=config_path)
+        async with app.run_test() as pilot:
+            await _await_first_sample(app)
+            await pilot.press("l")
+            await pilot.pause()
+            assert _field_text(app, "log") == "[tag] loading model (slot=0)"
+            assert app.is_running
 
     asyncio.run(scenario())
 
@@ -1296,6 +1645,82 @@ def test_model_line_props_only_when_name_fetcher_fails(tmp_path: Path) -> None:
     asyncio.run(scenario())
 
 
+def test_panel_titles_carry_hardware_names(tmp_path: Path) -> None:
+    """Injected name readers title the GPU/System panels with the shortened names, read once."""
+    sampler = _FixedSampler(_fixed_sample())
+    reads: list[str] = []
+
+    def cpu_reader() -> str | None:
+        reads.append("cpu")
+        return "AMD Ryzen 5 5600X 6-Core Processor"
+
+    def gpu_reader() -> str | None:
+        reads.append("gpu")
+        return "Navi 32 [Radeon RX 7700 XT / 7800 XT]"
+
+    async def scenario() -> None:
+        app = QwenmonTui(
+            _config(tmp_path),
+            sampler,
+            cpu_name_reader=cpu_reader,
+            gpu_name_reader=gpu_reader,
+        )
+        async with app.run_test() as pilot:
+            # Titles are set in on_mount from the synchronous name reads.
+            assert app.query_one("#gpu-panel").border_title == "Radeon RX 7700 XT"
+            assert app.query_one("#system-panel").border_title == "AMD Ryzen 5 5600X"
+            # The llama-server title is unaffected by the hardware names.
+            assert app.query_one("#llm-panel").border_title == "llama-server (:8080)"
+            # Each reader ran exactly once at mount (no re-reads while running).
+            assert sorted(reads) == ["cpu", "gpu"]
+            await _await_first_sample(app)
+            await pilot.pause()
+            assert app.is_running
+
+    asyncio.run(scenario())
+
+
+def _raising_name_reader() -> str | None:
+    """Fake hardware-name reader that always raises, exercising the suppress path."""
+    msg = "simulated name read failure"
+    raise RuntimeError(msg)
+
+
+@pytest.mark.parametrize(
+    ("cpu_reader", "gpu_reader"),
+    [
+        pytest.param(lambda: None, lambda: None, id="none"),
+        pytest.param(lambda: "", lambda: "", id="empty"),
+        pytest.param(_raising_name_reader, _raising_name_reader, id="raising"),
+    ],
+)
+def test_panel_titles_fall_back_on_unusable_names(
+    tmp_path: Path,
+    cpu_reader: Callable[[], str | None],
+    gpu_reader: Callable[[], str | None],
+) -> None:
+    """``None``/empty/raising readers degrade to ``GPU``/``System`` titles; the app still runs."""
+    sampler = _FixedSampler(_fixed_sample())
+
+    async def scenario() -> None:
+        app = QwenmonTui(
+            _config(tmp_path),
+            sampler,
+            cpu_name_reader=cpu_reader,
+            gpu_name_reader=gpu_reader,
+        )
+        async with app.run_test() as pilot:
+            assert app.query_one("#gpu-panel").border_title == "GPU"
+            assert app.query_one("#system-panel").border_title == "System"
+            # The app runs normally: samples still render after the failed lookups.
+            await _await_first_sample(app)
+            await pilot.pause()
+            assert "85.5%" in _field_text(app, "gpu-util")
+            assert app.is_running
+
+    asyncio.run(scenario())
+
+
 def test_layout_structure(tmp_path: Path) -> None:
     """GPU and System panels share the top row; the llama-server panel spans below.
 
@@ -1315,13 +1740,15 @@ def test_layout_structure(tmp_path: Path) -> None:
             assert app.query_one("#gpu-panel").border_title == "GPU"
             assert app.query_one("#system-panel").border_title == "System"
             assert app.query_one("#llm-panel").border_title == "llama-server (:8080)"
-            for widget_id in ("cpu", "ram", "swap"):
+            for widget_id in ("cpu", "cpu-temp", "ram", "swap"):
                 assert app.query(f"#system-panel #{widget_id}"), widget_id
             # VRAM/RAM render as block bars on their readout rows: no sparklines.
             assert not app.query("#gpu-panel #spark-vram")
             assert not app.query("#gpu-panel #spark-fan")
             assert app.query("#system-panel #spark-cpu")
             assert not app.query("#system-panel #spark-ram")
+            # CPU temp is a readout like GPU temp: no sparkline for it either.
+            assert not app.query("#system-panel #spark-cpu-temp")
 
     asyncio.run(scenario())
 

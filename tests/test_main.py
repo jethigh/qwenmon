@@ -49,6 +49,7 @@ def _make_sample(timestamp: datetime) -> Sample:
         fan_rpm=1850,
         fan_percent=37.0,
         cpu_percent=12.5,
+        cpu_temp_celsius=52.3,
         mem_total_bytes=32749876 * 1024,
         mem_available_bytes=24589120 * 1024,
         swap_free_bytes=7001234 * 1024,

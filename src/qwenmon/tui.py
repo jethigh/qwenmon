@@ -2,20 +2,28 @@
 
 Textual is imported here and ONLY here (ADR 0003); the daemon core stays
 stdlib-only. This module never writes to the JSONL log — ADR 0002 governs
-logging, and the TUI is display-only; its single file write is one small
-theme config (``$XDG_CONFIG_HOME/qwenmon/tui-theme``, defaulting to
-``~/.config/qwenmon/tui-theme``) so the picked theme survives restarts.
+logging, and the TUI is display-only; its file writes are two small config
+files under ``$XDG_CONFIG_HOME/qwenmon`` (defaulting to ``~/.config/qwenmon``)
+— ``tui-theme`` and ``tui-log-path`` — so the picked theme and the configured
+llama-server log path survive restarts.
 
 Layout: full-bleed chrome — a Textual ``Header`` whose subtitle carries the
 sample timestamp and metrics status hugs the top edge, a Textual ``Footer``
 rendering the quit binding, the live refresh interval (``i`` opens a modal
-picker over the fixed presets), and the live theme name (``t`` opens a modal
-picker over all built-in themes) hugs the bottom edge; between them a padded
-content wrapper holds the dashboard body: a top row with the GPU panel and the
-CPU/RAM/swap System panel side by side, and a full-width llama-server panel
-below (model line, phase, live rates, context bar, per-slot rows, plus
-60-sample sparklines). Each section panel is framed
-(rounded, ``$primary``) with its title centered in the top border.
+picker over the fixed presets), the theme picker (``t`` opens a modal
+picker over all built-in themes), and the log/config keys (``l`` toggles the
+log section, ``c`` opens the configuration modal) hugs the bottom edge;
+between them a padded content wrapper holds the dashboard body: a top row
+with the GPU panel and the CPU/RAM/swap System panel (plus a CPU temp
+readout) side by side, a full-width llama-server panel below (model line,
+phase, live rates, context bar, per-slot rows, plus 60-sample sparklines),
+and — toggled with ``l``, hidden by default — a llama-server log section
+showing the last 10 lines of the user-configured log file. Each section panel is framed
+(rounded, ``$primary``) with its title centered in the top border. The GPU and
+System titles carry the machine's hardware names — the GPU name resolved from
+the sysfs PCI ID against the system ``pci.ids`` database, the CPU name from
+``/proc/cpuinfo`` — read once at mount and shortened generically; ``GPU`` and
+``System`` remain the fallbacks when a name is unavailable.
 """
 
 from __future__ import annotations
@@ -23,6 +31,7 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import os
+import re
 import threading
 from collections import deque
 from collections.abc import Callable, Sequence
@@ -36,8 +45,9 @@ from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
 from textual.screen import ModalScreen
-from textual.widgets import Footer, Header, OptionList, Sparkline, Static
+from textual.widgets import Footer, Header, Input, OptionList, Sparkline, Static
 
+from qwenmon import hardware
 from qwenmon.config import Config, parse_args
 from qwenmon.llm import (
     RequestSummary,
@@ -84,6 +94,19 @@ def _default_theme_path() -> Path:
     if xdg:
         return Path(xdg) / "qwenmon" / "tui-theme"
     return Path.home() / ".config" / "qwenmon" / "tui-theme"
+
+
+def _default_log_config_path() -> Path:
+    """Log-path config file: ``$XDG_CONFIG_HOME/qwenmon/tui-log-path``.
+
+    Defaults to ``~/.config/qwenmon/tui-log-path`` when ``XDG_CONFIG_HOME`` is
+    unset. Resolved lazily at use time (not import time) so tests can inject
+    their own path.
+    """
+    xdg = os.environ.get("XDG_CONFIG_HOME")
+    if xdg:
+        return Path(xdg) / "qwenmon" / "tui-log-path"
+    return Path.home() / ".config" / "qwenmon" / "tui-log-path"
 
 
 def format_bytes(value: int | None) -> str:
@@ -259,6 +282,28 @@ def _format_slot_row(slot: SlotState) -> str:
     )
 
 
+def _format_log_lines(path: str | None, tail: int = 10) -> str:
+    """The LAST ``tail`` lines of the llama-server log file, joined with newlines.
+
+    ``None``/empty path renders the configuration hint; a missing or
+    unreadable file (``OSError``/``UnicodeDecodeError``) renders ``n/a``; an
+    empty existing file renders its own placeholder. Each line is stripped of
+    trailing whitespace and fewer than ``tail`` lines render all that exist.
+    The file is consumed through a bounded ``deque`` (never fully buffered)
+    and this helper never raises.
+    """
+    if not path:
+        return "log not configured — press c"
+    try:
+        with Path(path).open() as handle:
+            lines = [line.rstrip() for line in deque(handle, maxlen=tail)]
+    except (OSError, UnicodeDecodeError):
+        return _NA
+    if not lines:
+        return "log is empty"
+    return "\n".join(lines)
+
+
 def _format_sample_time(sample: Sample) -> str:
     """Header clock for the sample timestamp: compact ``HH:MM:SS UTC``.
 
@@ -278,6 +323,60 @@ def _server_label(server_url: str) -> str:
     if port is not None:
         return f"llama-server (:{port})"
     return "llama-server"
+
+
+def _short_cpu_name(name: str) -> str:
+    """Shorten a CPU model name for the panel title by generic string normalization.
+
+    Strips ``(R)``/``(TM)``/``(C)`` markers, a trailing ``@ <freq>`` suffix
+    (e.g. ``@ 2.60GHz``), a trailing ``<N>-Core Processor`` suffix, and a
+    trailing ``CPU`` token, then collapses whitespace. Unrecognized formats
+    pass through with only the whitespace collapsed.
+    """
+    short = name.strip()
+    for marker in ("(R)", "(TM)", "(C)"):
+        short = short.replace(marker, "")
+    short = re.sub(r"\s*@\s*\S+$", "", short)
+    short = re.sub(r"\s+\d+-Core Processor$", "", short)
+    short = re.sub(r"\bCPU$", "", short)
+    return " ".join(short.split())
+
+
+def _short_gpu_name(name: str) -> str:
+    """Shorten a GPU name for the panel title: the first ``[...]`` group wins.
+
+    pci.ids device names look like ``Navi 32 [Radeon RX 7700 XT / 7800 XT]``;
+    the first `` / ``-separated alternative inside the first bracket group is
+    the marketing name. Names without a closed bracket group pass through
+    unchanged.
+    """
+    match = re.search(r"\[(.+?)\]", name)
+    if match is None:
+        return name
+    return match.group(1).split(" / ")[0].strip()
+
+
+def _hardware_title(
+    reader: Callable[[], str | None] | None,
+    shorten: Callable[[str], str],
+    fallback: str,
+) -> str:
+    """Panel title from a hardware-name reader; ``fallback`` when unusable.
+
+    Reads the name once (local file reads, like ``_restore_theme``) and
+    shortens it for the border title. A missing reader, a ``None`` or empty
+    name, a shortening that collapses to empty, or any raised exception
+    degrades to ``fallback`` — the TUI never crashes on a name lookup.
+    """
+    if reader is None:
+        return fallback
+    with contextlib.suppress(Exception):
+        raw = reader()
+        if raw:
+            short = shorten(raw)
+            if short:
+                return short
+    return fallback
 
 
 class IntervalPicker(ModalScreen[float | None]):
@@ -383,28 +482,91 @@ class ThemePicker(ModalScreen[str | None]):
         self.dismiss(self._themes[event.option_index])
 
 
+class ConfigModal(ModalScreen[str | None]):
+    """Modal panel configuring the llama-server log file path.
+
+    Dismisses with the input value stripped on submit, or ``None`` on cancel
+    (escape). The single ``Input`` is pre-filled with the current configured
+    path (empty when unset) and focused at mount. Textual 8.2's ``Input``
+    binds enter to its ``submit`` action, which posts ``Input.Submitted`` —
+    handled here to dismiss with the stripped value (whitespace-only input
+    dismisses with the empty string, i.e. unset).
+    """
+
+    BINDINGS = [Binding("escape", "dismiss", "Cancel", priority=True)]
+
+    CSS = """
+    ConfigModal {
+        align: center middle;
+    }
+    #config-panel {
+        width: auto;
+        height: auto;
+        border: round $primary;
+        border-title-align: center;
+        border-title-color: $text;
+        padding: 0 2;
+    }
+    #config-input {
+        width: 40;
+    }
+    """
+
+    def __init__(self, current: str) -> None:
+        super().__init__()
+        self._current = current
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="config-panel"):
+            yield Input(value=self._current, id="config-input")
+            yield Static("enter apply · esc cancel", id="config-hint")
+
+    def on_mount(self) -> None:
+        self.query_one("#config-panel").border_title = "Configuration"
+        self.query_one("#config-input", Input).focus()
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        """The input was submitted (enter): dismiss with its stripped value."""
+        self.dismiss(event.value.strip())
+
+
 class QwenmonTui(App):
     """Framed dashboard: Header chrome, GPU | System panels, llama-server panel,
-    Footer chrome.
+    log section, Footer chrome.
 
     The three section panels are rounded frames (``$primary``) whose titles —
-    ``GPU``, ``System``, and the server label — sit centered in the top border,
-    set in ``on_mount`` via ``Widget.border_title``.
+    the GPU name, the CPU name, and the server label — sit centered in the top
+    border, set in ``on_mount`` via ``Widget.border_title``. The GPU and System
+    titles carry the machine's hardware names, read once at mount through the
+    injected ``cpu_name_reader``/``gpu_name_reader`` (production wires
+    ``hardware.read_cpu_name``/``hardware.read_gpu_name``) and shortened
+    generically; ``GPU``/``System`` are the fallbacks when a reader is unwired
+    or a name is unavailable.
 
     The ``Header`` subtitle carries the sample timestamp and metrics status
-    (via ``App.sub_title``); the ``Footer`` renders the quit binding and two
-    live labels from ``BINDINGS`` — the ``i`` binding's description is
+    (via ``App.sub_title``); the ``Footer`` renders the quit binding and one
+    live label from ``BINDINGS`` — the ``i`` binding's description is
     rewritten to ``interval: <N> s`` whenever the interval changes (see
-    ``_apply_interval_label``), and the ``t`` binding's to ``theme: <name>``
-    whenever the theme changes (see ``_apply_theme``). The command palette
-    hint is hidden (this app has none) and the Header's wall-clock is
-    disabled (it would misrepresent the sample timestamp).
+    ``_apply_interval_label``); the ``t`` binding keeps its static ``theme``
+    description. The command palette hint is hidden (this app has none) and
+    the Header's wall-clock is disabled (it would misrepresent the sample
+    timestamp).
 
-    The theme persists across restarts: ``on_mount`` restores the saved name
-    from the theme config file (``_default_theme_path``; ``theme_path`` is a
-    keyword-only injection point for tests), and picking a theme writes that
-    file. It is the TUI's only write — the JSONL log is never touched, and
-    every config I/O error is swallowed so the TUI never crashes on them.
+    The theme and the configured log path persist across restarts:
+    ``on_mount`` restores them from their config files
+    (``_default_theme_path``/``_default_log_config_path``; ``theme_path``/
+    ``log_config_path`` are keyword-only injection points for tests), and
+    picking a theme or applying a log path writes those files. They are the
+    TUI's only writes — the JSONL log is never touched, and every config I/O
+    error is swallowed so the TUI never crashes on them.
+
+    The log section (``l`` toggles it; hidden by default) renders the last 10
+    lines of the user-configured llama-server log file via
+    ``_format_log_lines`` — ``c`` opens the ``ConfigModal`` that sets the
+    path. While visible it re-reads the file on every metrics refresh; until a
+    path is configured it shows a configuration hint, and a missing or
+    unreadable file degrades to ``n/a`` — the TUI never crashes on log I/O
+    either.
 
     A single background worker thread polls the injected sampler every
     ``self._interval`` seconds and posts each ``Sample`` to the UI thread via
@@ -452,6 +614,8 @@ class QwenmonTui(App):
         Binding("q", "quit", "Quit", priority=True),
         Binding("i", "show_interval_picker", "interval", priority=True),
         Binding("t", "show_theme_picker", "theme", priority=True),
+        Binding("l", "toggle_log", "log", priority=True),
+        Binding("c", "show_config", "config", priority=True),
     ]
 
     CSS = """
@@ -465,12 +629,14 @@ class QwenmonTui(App):
     #delta-row,
     #gpu-panel,
     #llm-panel,
+    #log-panel,
     #system-panel {
         height: auto;
     }
     #gpu-panel,
     #system-panel,
-    #llm-panel {
+    #llm-panel,
+    #log-panel {
         border: round $primary;
         border-title-align: center;
         border-title-color: $text;
@@ -486,6 +652,16 @@ class QwenmonTui(App):
     #llm-panel {
         width: 1fr;
         margin-top: 1;
+    }
+    #log-panel {
+        width: 1fr;
+        margin-top: 1;
+    }
+    /* ID specificity beats the global `Static { width: auto; }`, so #log is
+       bounded by the panel width and its long lines wrap instead of
+       overflowing the frame (content is unchanged — wrapping is visual). */
+    #log {
+        width: 1fr;
     }
     /* One blank line between each direct child row of the three panels;
        the :last-child reset keeps the frame from growing a trailing gap
@@ -514,15 +690,22 @@ class QwenmonTui(App):
         sampler: _TuiSampler,
         model_fetcher: Callable[[str], str | None] | None = None,
         props_fetcher: Callable[[str], dict[str, Any] | None] | None = None,
+        cpu_name_reader: Callable[[], str | None] | None = None,
+        gpu_name_reader: Callable[[], str | None] | None = None,
         clock: Callable[[], datetime] | None = None,
         *,
         theme_path: Path | None = None,
+        log_config_path: Path | None = None,
     ) -> None:
         super().__init__()
         self._config = config
         self._sampler = sampler
         self._model_fetcher = model_fetcher
         self._props_fetcher = props_fetcher
+        # Hardware-name readers for the GPU/System panel titles; None means
+        # the reader is never called and the title falls back to GPU/System.
+        self._cpu_name_reader = cpu_name_reader
+        self._gpu_name_reader = gpu_name_reader
         self._clock: Callable[[], datetime] = clock if clock is not None else _utc_now
         self._sample: Sample | None = None
         # One-shot fetch results merged into the model line; None means the
@@ -536,6 +719,11 @@ class QwenmonTui(App):
         # Theme config file for persistence; None means the default path is
         # resolved lazily at use time (tests inject their own).
         self._theme_path = theme_path
+        # Log-path config file for persistence (same injection rule) and the
+        # current configured llama-server log path: None means unset, the
+        # value is restored at mount and rewritten by the config modal.
+        self._log_config_path = log_config_path
+        self._log_path: str | None = None
         self._stop = threading.Event()
         self._gpu_util_history: deque[float] = deque(maxlen=_HISTORY_WINDOW)
         self._tokens_history: deque[float] = deque(maxlen=_HISTORY_WINDOW)
@@ -556,6 +744,7 @@ class QwenmonTui(App):
                     yield Static(_NA, id="cpu")
                     yield self._sparkline_row("spark-cpu")
                     yield Static(_NA, id="ram")
+                    yield Static(_NA, id="cpu-temp")
                     yield Static(_NA, id="swap")
             with Vertical(id="llm-panel"):
                 yield Static(_NA, id="model")
@@ -566,6 +755,11 @@ class QwenmonTui(App):
                 yield self._sparkline_row("spark-prompt-tokens")
                 yield Static(_NA, id="ctx")
                 yield Static("", id="slots")
+            # The log section starts hidden; ``l`` toggles it. Its Static is
+            # markup-free: log lines are data, and bracketed text must survive.
+            log_panel = Vertical(Static(_NA, id="log", markup=False), id="log-panel")
+            log_panel.display = False
+            yield log_panel
         yield Footer(show_command_palette=False)
 
     @staticmethod
@@ -578,9 +772,14 @@ class QwenmonTui(App):
         )
 
     def on_mount(self) -> None:
-        self.query_one("#gpu-panel", Vertical).border_title = "GPU"
-        self.query_one("#system-panel", Vertical).border_title = "System"
+        self.query_one("#gpu-panel", Vertical).border_title = _hardware_title(
+            self._gpu_name_reader, _short_gpu_name, "GPU"
+        )
+        self.query_one("#system-panel", Vertical).border_title = _hardware_title(
+            self._cpu_name_reader, _short_cpu_name, "System"
+        )
         self.query_one("#llm-panel", Vertical).border_title = _server_label(self._config.server_url)
+        self.query_one("#log-panel", Vertical).border_title = "llama-server log"
         self._apply_interval_label()
         self._sampling_loop()
         if self._model_fetcher is not None:
@@ -588,7 +787,7 @@ class QwenmonTui(App):
         if self._props_fetcher is not None:
             self._load_props()
         self._restore_theme()
-        self._set_binding_description("show_theme_picker", f"theme: {self.theme}")
+        self._restore_log_path()
 
     def _apply_interval_label(self) -> None:
         """Rewrite the ``i`` binding's Footer description to the live interval."""
@@ -645,7 +844,6 @@ class QwenmonTui(App):
         if name not in self.available_themes:
             return
         self.theme = name
-        self._set_binding_description("show_theme_picker", f"theme: {name}")
         self._save_theme(name)
 
     def _restore_theme(self) -> None:
@@ -672,6 +870,66 @@ class QwenmonTui(App):
         with contextlib.suppress(OSError):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(f"{name}\n")
+
+    def action_toggle_log(self) -> None:
+        """Flip the log section's visibility; render it immediately when shown."""
+        panel = self.query_one("#log-panel", Vertical)
+        panel.display = not panel.display
+        if panel.display:
+            self._render_log()
+
+    def _render_log(self) -> None:
+        """Repaint the log section from the configured log file (never raises)."""
+        self.query_one("#log", Static).update(_format_log_lines(self._log_path))
+
+    def action_show_config(self) -> None:
+        """Open the configuration modal; apply its result when dismissed."""
+        self.push_screen(ConfigModal(self._log_path or ""), callback=self._apply_log_path)
+
+    def _apply_log_path(self, value: str | None) -> None:
+        """Config-modal dismiss callback: ``None`` (escape) is a no-op, else apply.
+
+        The value is stored stripped (empty means unset) and persisted
+        best-effort; a visible log section re-renders now so the new path
+        takes effect without waiting for the next metrics tick.
+        """
+        if value is None:
+            return
+        stripped = value.strip()
+        self._log_path = stripped or None
+        self._save_log_path(stripped)
+        if self.query_one("#log-panel").display:
+            self._render_log()
+
+    def _restore_log_path(self) -> None:
+        """Restore the saved log path at mount; any problem leaves it unset.
+
+        Reads the log-path config file and strips the content; missing, empty,
+        or unreadable all mean unset. The value is stored as-is — a bogus path
+        simply renders ``n/a`` in the log section. All read errors are
+        swallowed: the TUI never crashes on config I/O.
+        """
+        path = (
+            self._log_config_path
+            if self._log_config_path is not None
+            else _default_log_config_path()
+        )
+        try:
+            value = path.read_text().strip()
+        except (OSError, UnicodeDecodeError):
+            return
+        self._log_path = value or None
+
+    def _save_log_path(self, value: str) -> None:
+        """Persist the log path; every filesystem error is swallowed."""
+        path = (
+            self._log_config_path
+            if self._log_config_path is not None
+            else _default_log_config_path()
+        )
+        with contextlib.suppress(OSError):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(f"{value}\n")
 
     @work(thread=True, exclusive=True, group="model")
     def _load_model(self) -> None:
@@ -850,14 +1108,17 @@ class QwenmonTui(App):
             f"  (avg {_avg(self._prompt_tokens_history)})",
             "ctx": ctx_line,
             "cpu": f"CPU {format_percent(sample.cpu_percent)}",
-            "ram": f"RAM    {_bar(ram_percent)}  {ram_used}/"
-            f"{format_bytes(sample.mem_available_bytes)}",
+            "cpu-temp": f"Temp   {format_float(sample.cpu_temp_celsius, 1)} °C",
+            "ram": f"RAM    {_bar(ram_percent)}  {ram_used}/{format_bytes(sample.mem_total_bytes)}",
             "swap": f"Swap {format_bytes(sample.swap_free_bytes)} free",
         }
         for field_id, line in lines.items():
             self.query_one(f"#{field_id}", Static).update(line)
         self._refresh_slots(sample.slots)
         self.sub_title = f"{_format_sample_time(sample)} · {_metrics_status(sample)}"
+        # The log section re-reads its file on every metrics tick while visible.
+        if self.query_one("#log-panel").display:
+            self._render_log()
 
     def _refresh_slots(self, slots: tuple[SlotState, ...] | None) -> None:
         """Repaint the per-slot rows; None/empty slots render no rows at all."""
@@ -883,6 +1144,8 @@ def main(argv: list[str] | None = None) -> int:
         sampler,
         model_fetcher=fetch_model_name,
         props_fetcher=fetch_server_info,
+        cpu_name_reader=hardware.read_cpu_name,
+        gpu_name_reader=lambda: hardware.read_gpu_name(cfg.gpu_path),
     ).run()
     return 0
 

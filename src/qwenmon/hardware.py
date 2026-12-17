@@ -1,5 +1,6 @@
 """Sysfs and procfs readers for GPU, CPU, and memory stats (all paths injectable)."""
 
+import re
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -152,6 +153,35 @@ def cpu_percent(prev: CpuTimes, curr: CpuTimes) -> float | None:
     return round(busy_delta / total_delta * 100, 1)
 
 
+def read_cpu_temp(hwmon_root: Path = Path("/sys/class/hwmon")) -> float | None:
+    """Read the CPU package temperature from the kernel hwmon tree.
+
+    Walks the sorted ``hwmon*`` candidate directories under ``hwmon_root`` and
+    picks the first one whose ``name`` file matches a known driver in
+    preference order: ``k10temp`` (AMD Ryzen) first, then ``coretemp`` (Intel).
+    The temperature comes from the matched directory's ``temp1_input``
+    (milli-°C → °C), the same conversion as GPU temperature.
+
+    Never raises (mirrors ``read_gpu``): a missing root directory, a missing or
+    unreadable ``name``/``temp1_input``, or malformed content all degrade to a
+    None result. The first name match wins — if the matched directory's
+    ``temp1_input`` is unusable the result is None rather than falling through
+    to another driver; a driver with no matching directory is simply skipped.
+    """
+    for driver in ("k10temp", "coretemp"):
+        for candidate in sorted(hwmon_root.glob("hwmon*")):
+            if not candidate.is_dir():
+                continue
+            try:
+                name = (candidate / "name").read_text().strip()
+            except (OSError, ValueError):
+                continue
+            if name == driver:
+                temp_milli_c = _read_int_node(candidate / "temp1_input")
+                return temp_milli_c / 1000.0 if temp_milli_c is not None else None
+    return None
+
+
 def read_meminfo(proc_meminfo_path: Path = Path("/proc/meminfo")) -> MemInfo:
     """Read memory and swap sizes from a /proc/meminfo file (kB converted to bytes).
 
@@ -181,3 +211,118 @@ def read_meminfo(proc_meminfo_path: Path = Path("/proc/meminfo")) -> MemInfo:
         swap_total_bytes=kib_values.get("SwapTotal", 0) * 1024,
         swap_free_bytes=kib_values.get("SwapFree", 0) * 1024,
     )
+
+
+# pci.ids database locations (Debian/Ubuntu first, Fedora/Arch fallback); the
+# first existing path wins when no explicit path is given.
+_PCI_IDS_CANDIDATES: tuple[Path, ...] = (
+    Path("/usr/share/misc/pci.ids"),
+    Path("/usr/share/hwdata/pci.ids"),
+)
+
+# Vendor header at column 0; the optional "C " prefix is tolerated for pci.ids
+# format variants (class-section lines like "C 00  Class ..." have only two hex
+# digits and cannot match the four-digit group).
+_PCI_VENDOR_LINE_RE = re.compile(r"^(?:C )?([0-9a-fA-F]{4})[ \t]")
+# Device entry: exactly one leading tab (two-tab subvendor/subdevice lines are
+# never device lines and must not shadow them).
+_PCI_DEVICE_LINE_RE = re.compile(r"^\t([0-9a-fA-F]{4})[ \t]+(.*)$")
+
+
+def read_cpu_name(proc_cpuinfo_path: Path = Path("/proc/cpuinfo")) -> str | None:
+    """Read the CPU model name from a /proc/cpuinfo file.
+
+    Returns the value of the first ``model name`` line (the key match is
+    case-insensitive, the value is stripped). Never raises (mirrors ``read_gpu``):
+    a missing or unreadable file, or an empty value, degrades to None.
+    """
+    try:
+        text = proc_cpuinfo_path.read_text()
+    except (OSError, UnicodeDecodeError):
+        return None
+    for line in text.splitlines():
+        key, sep, value = line.partition(":")
+        if sep and key.strip().lower() == "model name":
+            return value.strip() or None
+    return None
+
+
+def _uevent_pci_id(gpu_path: Path) -> tuple[str, str] | None:
+    """Return the lowercased ``(vendor, device)`` hex pair from a sysfs ``uevent`` node.
+
+    Never raises: a missing/unreadable node or a malformed first ``PCI_ID=`` line
+    (non-hex group, wrong number of groups, empty group) degrades to None.
+    """
+    try:
+        text = (gpu_path / "uevent").read_text()
+    except (OSError, UnicodeDecodeError):
+        return None
+    for line in text.splitlines():
+        if not line.startswith("PCI_ID="):
+            continue
+        vendor, sep, device = line[len("PCI_ID=") :].partition(":")
+        if not sep:
+            return None
+        try:
+            int(vendor, 16)
+            int(device, 16)
+        except ValueError:
+            return None
+        return vendor.lower(), device.lower()
+    return None
+
+
+def _pci_ids_device_name(pci_ids_path: Path, vendor_id: str, device_id: str) -> str | None:
+    """Scan a pci.ids database for the device name under ``vendor_id``.
+
+    Both ids are lowercase hex strings. Only device lines inside the target
+    vendor's block count (vendor-scoped), and only the first match with a
+    non-empty name is returned. Never raises: a missing/unreadable database or
+    an absent device degrades to None.
+    """
+    try:
+        text = pci_ids_path.read_text()
+    except (OSError, UnicodeDecodeError):
+        return None
+    in_block = False
+    for line in text.splitlines():
+        if not line.strip() or line[0] in "#;":
+            continue
+        if line.startswith("\t\t"):
+            continue  # subvendor/subdevice entries never shadow device lines
+        if line.startswith("\t"):
+            if not in_block:
+                continue
+            match = _PCI_DEVICE_LINE_RE.match(line)
+            if match is None:
+                continue
+            name = match.group(2).strip()
+            if match.group(1).lower() == device_id and name:
+                return name
+            continue
+        match = _PCI_VENDOR_LINE_RE.match(line)
+        in_block = match is not None and match.group(1).lower() == vendor_id
+    return None
+
+
+def read_gpu_name(gpu_path: Path, pci_ids_path: Path | None = None) -> str | None:
+    """Resolve the GPU marketing name from sysfs plus the system pci.ids database.
+
+    Step 1 reads the ``uevent`` node under ``gpu_path`` for the ``PCI_ID=<vid>:<did>``
+    hex pair. Step 2 scans the pci.ids database — the explicit ``pci_ids_path`` when
+    given, otherwise the first existing candidate in ``_PCI_IDS_CANDIDATES`` — for
+    the device entry under that vendor and returns its name.
+
+    Never raises (mirrors ``read_gpu``): a missing/malformed uevent, a missing or
+    unreadable database, or a device absent from the database all degrade to None.
+    """
+    pci_id = _uevent_pci_id(gpu_path)
+    if pci_id is None:
+        return None
+    vendor_id, device_id = pci_id
+    database = pci_ids_path
+    if database is None:
+        database = next((path for path in _PCI_IDS_CANDIDATES if path.exists()), None)
+    if database is None:
+        return None
+    return _pci_ids_device_name(database, vendor_id, device_id)

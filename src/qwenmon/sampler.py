@@ -7,13 +7,21 @@ from pathlib import Path
 from typing import Any
 
 from qwenmon.config import Config
-from qwenmon.hardware import CpuTimes, MemInfo, cpu_percent, read_cpu_times, read_gpu, read_meminfo
+from qwenmon.hardware import (
+    CpuTimes,
+    MemInfo,
+    cpu_percent,
+    read_cpu_temp,
+    read_cpu_times,
+    read_gpu,
+    read_meminfo,
+)
 from qwenmon.llm import RequestSummary, SlotsClient, SlotState
 
 
 @dataclass(frozen=True)
 class Sample:
-    """One activity-gated sample; serializes to a single JSONL record (20 keys).
+    """One activity-gated sample; serializes to a single JSONL record (21 keys).
 
     Every non-timestamp field is ``None`` when its source was unavailable,
     unreadable, or produced a non-finite value; ``None`` serializes to JSON null.
@@ -28,6 +36,7 @@ class Sample:
     fan_rpm: int | None
     fan_percent: float | None
     cpu_percent: float | None
+    cpu_temp_celsius: float | None
     mem_total_bytes: int | None
     mem_available_bytes: int | None
     swap_free_bytes: int | None
@@ -62,6 +71,7 @@ class Sample:
             "fan_rpm": self.fan_rpm,
             "fan_percent": self.fan_percent,
             "cpu_percent": self.cpu_percent,
+            "cpu_temp_celsius": self.cpu_temp_celsius,
             "mem_total_bytes": self.mem_total_bytes,
             "mem_available_bytes": self.mem_available_bytes,
             "swap_free_bytes": self.swap_free_bytes,
@@ -102,9 +112,10 @@ class Sampler:
     """Collects hardware and LLM state each tick and applies the activity gate.
 
     All sources are injected: the GPU sysfs tree comes from ``config.gpu_path``,
-    the procfs files from ``proc_stat_path``/``proc_meminfo_path``, and the LLM
-    state from the injected ``SlotsClient``. Source failures degrade to None
-    fields and never raise; only the activity gate can suppress a tick.
+    the procfs files from ``proc_stat_path``/``proc_meminfo_path``, the CPU
+    temperature from the hwmon tree at ``hwmon_path``, and the LLM state from
+    the injected ``SlotsClient``. Source failures degrade to None fields and
+    never raise; only the activity gate can suppress a tick.
 
     Collection is split in two: :meth:`collect_sample` always reads every
     source and returns a fully populated ``Sample`` (None fields for failed or
@@ -138,11 +149,13 @@ class Sampler:
         client: SlotsClient,
         proc_stat_path: Path = Path("/proc/stat"),
         proc_meminfo_path: Path = Path("/proc/meminfo"),
+        hwmon_path: Path = Path("/sys/class/hwmon"),
     ) -> None:
         self._config = config
         self._client = client
         self._proc_stat_path = proc_stat_path
         self._proc_meminfo_path = proc_meminfo_path
+        self._hwmon_path = hwmon_path
         self._gpu_path = config.gpu_path
         self._prev_cpu: CpuTimes | None = None
         self._pending_requests: list[RequestSummary] = []
@@ -175,6 +188,8 @@ class Sampler:
                 cpu_value = cpu_percent(self._prev_cpu, curr_cpu)
             self._prev_cpu = curr_cpu
 
+        cpu_temp = _sanitize(read_cpu_temp(self._hwmon_path))  # never raises: failure is None
+
         state = self._client.read(self._config.server_url, now_utc)
         if state is not None:
             self._pending_requests.extend(state.completed_requests)
@@ -203,6 +218,7 @@ class Sampler:
             fan_rpm=gpu.fan_rpm,
             fan_percent=fan_percent,
             cpu_percent=_sanitize(cpu_value),
+            cpu_temp_celsius=cpu_temp,
             mem_total_bytes=mem.mem_total_bytes if mem is not None else None,
             mem_available_bytes=mem.mem_available_bytes if mem is not None else None,
             swap_free_bytes=mem.swap_free_bytes if mem is not None else None,
